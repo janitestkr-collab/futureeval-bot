@@ -1,0 +1,36 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local secrets & credentials
+.env
+.env.*
+*.key
+*.pem
+
+# Runtime state, idempotency ledgers & sealed logs
+state/
+logs/
+sealed/
+*.sqlite3
+*.sqlite3-journal
+*.db
+ledger.json
+
+# Locally cached third-party historical datasets (excluded from MIT repo; see data/README.md)
+data/*.json
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

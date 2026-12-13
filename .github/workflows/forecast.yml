@@ -1,0 +1,210 @@
+name: Autonomous FutureEval Forecasting Bot
+
+on:
+  schedule:
+    # Poll every 30 minutes (questions stay open for 3 hours); stays disabled unless ENABLE_LIVE_BOT == 'true'
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode (dry-run | bot-testing-area | live-tournament)"
+        required: true
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - bot-testing-area
+          - live-tournament
+      tournament_id:
+        description: "Explicit tournament ID or slug (REQUIRED for write modes; e.g., 32977 for smoke)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: futureeval-bot-${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'live-tournament' }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  # Job 1: Offline zero-network dry-run & full unit test suite (ZERO secrets passed)
+  dry_run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'dry-run'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.12 (zero pip installs required)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Run self-contained unit & mock-E2E test suite
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -I -B -X utf8 -m unittest discover -s tests -v
+
+      - name: Run strict zero-network offline dry-run
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -I -B -X utf8 scripts/run_bot.py --mode dry-run
+
+  # Job 2: Unscored Bot Testing Area (#32977) smoke test — strictly gated on main + ENABLE_SMOKE_BOT == 'true'
+  smoke_test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: smoke-testing
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.mode == 'bot-testing-area' &&
+      vars.ENABLE_SMOKE_BOT == 'true' &&
+      (inputs.tournament_id == '32977' || inputs.tournament_id == 'bot-testing-area')
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.12 (zero pip installs required)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore keyed HMAC-SHA256 smoke idempotency ledger (best-effort cache)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: state/
+          key: futureeval-smoke-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            futureeval-smoke-ledger-${{ github.ref_name }}-
+
+      - name: Validate required smoke secrets and explicit tournament ID
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          BOT_TOURNAMENT: ${{ inputs.tournament_id }}
+        run: |
+          if [ -z "$BOT_TOURNAMENT" ] || { [ "$BOT_TOURNAMENT" != "32977" ] && [ "$BOT_TOURNAMENT" != "bot-testing-area" ]; }; then
+            echo '{"error_code":"ERR_INVALID_SMOKE_TOURNAMENT"}'
+            exit 1
+          fi
+          if [ -z "$METACULUS_TOKEN" ] || [ -z "$OPENROUTER_API_KEY" ]; then
+            echo '{"error_code":"ERR_MISSING_SECRETS"}'
+            exit 1
+          fi
+
+      - name: Execute #32977 4-Type Smoke Test (Blind Telemetry Only)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
+          LEDGER_HMAC_KEY: ${{ secrets.LEDGER_HMAC_KEY }}
+          BOT_TOURNAMENT: ${{ inputs.tournament_id }}
+          MIN_CREDITS_USD: ${{ vars.MIN_CREDITS_USD || '5.0' }}
+        run: |
+          mkdir -p state
+          python -I -B -X utf8 scripts/run_bot.py \
+            --mode "bot-testing-area" \
+            --tournament "$BOT_TOURNAMENT" \
+            --ledger-path "state/smoke_ledger.sqlite3" \
+            --min-credits "$MIN_CREDITS_USD" \
+            --max-questions 4 \
+            --timeout-seconds 600
+
+      - name: Persist keyed HMAC-SHA256 smoke ledger even on partial failure
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: state/
+          key: futureeval-smoke-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # Job 3: Autonomous Live Tournament — strictly gated on main + ENABLE_LIVE_BOT == 'true' + TARGET_TOURNAMENT match
+  live_forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: live-tournament
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      vars.ENABLE_LIVE_BOT == 'true' &&
+      vars.TARGET_TOURNAMENT != '' &&
+      vars.TARGET_TOURNAMENT != '32977' &&
+      vars.TARGET_TOURNAMENT != 'bot-testing-area' &&
+      (
+        github.event_name == 'schedule' ||
+        (
+          github.event_name == 'workflow_dispatch' &&
+          inputs.mode == 'live-tournament' &&
+          inputs.tournament_id == vars.TARGET_TOURNAMENT
+        )
+      )
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.12 (zero pip installs required)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore keyed HMAC-SHA256 idempotency ledger (best-effort cache)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: state/
+          key: futureeval-live-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            futureeval-live-ledger-${{ github.ref_name }}-
+
+      - name: Validate required live secrets and pinned TARGET_TOURNAMENT
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          TARGET_TOURNAMENT_VAR: ${{ vars.TARGET_TOURNAMENT }}
+          BOT_TOURNAMENT: ${{ github.event_name == 'workflow_dispatch' && inputs.tournament_id || vars.TARGET_TOURNAMENT }}
+        run: |
+          if [ -z "$TARGET_TOURNAMENT_VAR" ] || [ "$BOT_TOURNAMENT" != "$TARGET_TOURNAMENT_VAR" ]; then
+            echo '{"error_code":"ERR_TOURNAMENT_TARGET_MISMATCH"}'
+            exit 1
+          fi
+          if [ "$BOT_TOURNAMENT" = "32977" ] || [ "$BOT_TOURNAMENT" = "bot-testing-area" ]; then
+            echo '{"error_code":"ERR_TESTING_TARGET_FORBIDDEN_IN_LIVE"}'
+            exit 1
+          fi
+          if [ -z "$METACULUS_TOKEN" ] || [ -z "$OPENROUTER_API_KEY" ]; then
+            echo '{"error_code":"ERR_MISSING_SECRETS"}'
+            exit 1
+          fi
+
+      - name: Execute Zero-HITL Live Tournament Cycle (Blind Telemetry Only)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
+          LEDGER_HMAC_KEY: ${{ secrets.LEDGER_HMAC_KEY }}
+          BOT_TOURNAMENT: ${{ vars.TARGET_TOURNAMENT }}
+          MIN_CREDITS_USD: ${{ vars.MIN_CREDITS_USD || '5.0' }}
+        run: |
+          mkdir -p state
+          python -I -B -X utf8 scripts/run_bot.py \
+            --mode "live-tournament" \
+            --tournament "$BOT_TOURNAMENT" \
+            --ledger-path "state/forecast_ledger.sqlite3" \
+            --min-credits "$MIN_CREDITS_USD" \
+            --max-questions 10 \
+            --timeout-seconds 600
+
+      - name: Persist keyed HMAC-SHA256 live ledger even on partial failure
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: state/
+          key: futureeval-live-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
