@@ -94,6 +94,192 @@ def _blocked_dry_run_transport(
     raise RuntimeError("Network transport is strictly disabled in dry-run mode")
 
 
+class _RunDeadlineExceeded(Exception):
+    """Internal control-flow signal when the soft wall-clock run deadline is reached."""
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _parse_forecast_start_time(obj: dict[str, Any]) -> float | None:
+    """Parse optional `start_time` (epoch float or ISO-8601 string) from ForecastSerializer."""
+    raw = obj.get("start_time")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("Invalid boolean start_time")
+    if isinstance(raw, (int, float)):
+        ts = float(raw)
+        if not math.isfinite(ts) or ts <= 0.0:
+            raise ValueError("Invalid numeric start_time")
+        return ts
+    if isinstance(raw, str) and raw.strip():
+        return parse_utc_timestamp(raw.strip(), date_only_end_of_day=False).timestamp()
+    raise ValueError("Invalid start_time type")
+
+
+def _extract_author_id(obj: dict[str, Any]) -> int | None:
+    """Extract optional integer author ID from a comment or forecast serializer dict."""
+    if "author_id" in obj and obj.get("author_id") is not None:
+        raw = obj.get("author_id")
+        if isinstance(raw, bool):
+            raise ValueError("Invalid boolean author_id")
+        return int(raw)
+    if "author" in obj and obj.get("author") is not None:
+        raw_author = obj.get("author")
+        if isinstance(raw_author, dict):
+            aid = raw_author.get("id")
+            if aid is None:
+                return None
+            if isinstance(aid, bool):
+                raise ValueError("Invalid boolean author.id")
+            return int(aid)
+        if isinstance(raw_author, bool):
+            raise ValueError("Invalid boolean author")
+        if isinstance(raw_author, int) or (isinstance(raw_author, str) and raw_author.strip().isdigit()):
+            return int(raw_author)
+        raise ValueError("Invalid author field")
+    return None
+
+
+def _extract_canonical_forecast_vector(
+    question: QuestionSpec,
+    forecast_obj: dict[str, Any],
+    *,
+    tol: float = 1e-4,
+) -> list[float] | None:
+    """Extract and type-check canonical forecast values from ForecastSerializer or request payload.
+
+    Supports real Metaculus `ForecastSerializer` payloads (which provide `forecast_values` and
+    `start_time` without `question_id`/`question`) as well as explicit request fields
+    (`probability_yes`, `probability_yes_per_category`, `continuous_cdf`).
+    """
+    if not isinstance(forecast_obj, dict) or not forecast_obj:
+        return None
+
+    qtype = question.question_type
+    raw_py = forecast_obj.get("probability_yes")
+    raw_mc = forecast_obj.get("probability_yes_per_category")
+    raw_cdf = forecast_obj.get("continuous_cdf")
+    raw_fv = forecast_obj.get("forecast_values")
+
+    if qtype == "binary":
+        if raw_mc is not None or raw_cdf is not None:
+            return None
+        vec_py: list[float] | None = None
+        if raw_py is not None:
+            if not _is_finite_number(raw_py):
+                return None
+            p = float(raw_py)
+            if not (0.0 <= p <= 1.0):
+                return None
+            vec_py = [1.0 - p, p]
+
+        vec_fv: list[float] | None = None
+        if raw_fv is not None:
+            if not isinstance(raw_fv, list) or len(raw_fv) != 2:
+                return None
+            if not all(_is_finite_number(x) for x in raw_fv):
+                return None
+            v0, v1 = float(raw_fv[0]), float(raw_fv[1])
+            if not (0.0 <= v0 <= 1.0 and 0.0 <= v1 <= 1.0):
+                return None
+            if abs((v0 + v1) - 1.0) > 1e-3:
+                return None
+            vec_fv = [v0, v1]
+
+        if vec_py is not None and vec_fv is not None:
+            if max(abs(a - b) for a, b in zip(vec_py, vec_fv)) > tol:
+                return None
+        return vec_py if vec_py is not None else vec_fv
+
+    if qtype == "multiple_choice":
+        if raw_py is not None or raw_cdf is not None:
+            return None
+        opts = question.options
+        k = len(opts)
+        if k < 2:
+            return None
+
+        vec_mc: list[float] | None = None
+        if raw_mc is not None:
+            if isinstance(raw_mc, dict):
+                if set(raw_mc.keys()) != set(opts):
+                    return None
+                vals: list[float] = []
+                for opt in opts:
+                    v = raw_mc.get(opt)
+                    if not _is_finite_number(v):
+                        return None
+                    fv = float(v)
+                    if not (0.0 <= fv <= 1.0):
+                        return None
+                    vals.append(fv)
+                if abs(sum(vals) - 1.0) > 1e-2:
+                    return None
+                vec_mc = vals
+            elif isinstance(raw_mc, list):
+                if len(raw_mc) != k or not all(_is_finite_number(x) for x in raw_mc):
+                    return None
+                vals = [float(x) for x in raw_mc]
+                if any(not (0.0 <= fv <= 1.0) for fv in vals) or abs(sum(vals) - 1.0) > 1e-2:
+                    return None
+                vec_mc = vals
+            else:
+                return None
+
+        vec_fv = None
+        if raw_fv is not None:
+            if not isinstance(raw_fv, list) or len(raw_fv) != k:
+                return None
+            if not all(_is_finite_number(x) for x in raw_fv):
+                return None
+            vals = [float(x) for x in raw_fv]
+            if any(not (0.0 <= fv <= 1.0) for fv in vals) or abs(sum(vals) - 1.0) > 1e-2:
+                return None
+            vec_fv = vals
+
+        if vec_mc is not None and vec_fv is not None:
+            if max(abs(a - b) for a, b in zip(vec_mc, vec_fv)) > tol:
+                return None
+        return vec_mc if vec_mc is not None else vec_fv
+
+    if qtype in CONTINUOUS_QUESTION_TYPES:
+        if raw_py is not None or raw_mc is not None:
+            return None
+        if question.scaling is None:
+            return None
+        expected_len = question.scaling.cdf_size
+
+        def _parse_cdf_list(raw_list: Any) -> list[float] | None:
+            if not isinstance(raw_list, list) or len(raw_list) != expected_len:
+                return None
+            if not all(_is_finite_number(x) for x in raw_list):
+                return None
+            vals = [float(x) for x in raw_list]
+            if any(not (0.0 <= fv <= 1.0) for fv in vals):
+                return None
+            for i in range(len(vals) - 1):
+                if vals[i] > vals[i + 1] + 1e-9:
+                    return None
+            return vals
+
+        vec_cdf = _parse_cdf_list(raw_cdf) if raw_cdf is not None else None
+        if raw_cdf is not None and vec_cdf is None:
+            return None
+        vec_fv = _parse_cdf_list(raw_fv) if raw_fv is not None else None
+        if raw_fv is not None and vec_fv is None:
+            return None
+
+        if vec_cdf is not None and vec_fv is not None:
+            if max(abs(a - b) for a, b in zip(vec_cdf, vec_fv)) > tol:
+                return None
+        return vec_cdf if vec_cdf is not None else vec_fv
+
+    return None
+
+
 def _extract_project_refs(post: dict[str, Any]) -> tuple[list[tuple[str | None, str | None]], set[str]]:
     """Extract paired `(numeric_id, slug)` project references and top-level numeric IDs.
 
@@ -250,6 +436,7 @@ class OpenQuestionEnvelope:
     background: str = ""
     scheduled_close_time: str | None = None
     has_existing_server_forecast: bool | None = False
+    latest_server_forecast: dict[str, Any] | None = None
 
     @classmethod
     def from_api_post(
@@ -376,12 +563,17 @@ class OpenQuestionEnvelope:
         ]
         criteria = "\n\n".join(p for p in criteria_parts if p)
         background = str(q.get("description") or post.get("description") or "").strip()
+        latest_mf: dict[str, Any] | None = None
+        if isinstance(raw_mf, dict) and isinstance(raw_mf.get("latest"), dict) and raw_mf["latest"]:
+            latest_mf = dict(raw_mf["latest"])
+
         return cls(
             question=spec,
             resolution_criteria=criteria,
             background=background,
             scheduled_close_time=close_time,
             has_existing_server_forecast=existing_mf,
+            latest_server_forecast=latest_mf,
         )
 
 
@@ -875,6 +1067,9 @@ class MetaculusBotClient:
             )
             url = f"{self.base_url}/posts/?{qs}"
             status, raw, _hdrs = self._transport("GET", url, self._headers(), None, self.timeout)
+            # L1: Re-check deadline immediately after EVERY page fetch (including last empty page)
+            if deadline is not None and time.monotonic() >= deadline:
+                self.last_fetch_timed_out = True
             if status != 200:
                 raise HttpStatusError(status)
             data = json.loads(raw.decode("utf-8"))
@@ -885,6 +1080,9 @@ class MetaculusBotClient:
                 break
 
             for post in posts:
+                if deadline is not None and time.monotonic() >= deadline:
+                    self.last_fetch_timed_out = True
+                    break
                 if not isinstance(post, dict):
                     continue
                 env = OpenQuestionEnvelope.from_api_post(
@@ -901,9 +1099,15 @@ class MetaculusBotClient:
                             verified = self.check_server_has_forecast(
                                 env.question.post_id, env.question.question_id
                             )
+                            if deadline is not None and time.monotonic() >= deadline:
+                                self.last_fetch_timed_out = True
                             env = replace(env, has_existing_server_forecast=verified)
                     seen_qids.add(env.question.question_id)
                     envelopes.append(env)
+
+            if self.last_fetch_timed_out or (deadline is not None and time.monotonic() >= deadline):
+                self.last_fetch_timed_out = True
+                break
 
             next_url = data.get("next")
             if not next_url:
@@ -913,6 +1117,43 @@ class MetaculusBotClient:
                 break
 
         return envelopes
+
+    def fetch_server_latest_forecast(
+        self, post_id: int, question_id: int
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Fetch authenticated `GET /api/posts/{post_id}/` and return `(state, latest_forecast)`.
+
+        Returns:
+          ("ok", latest_dict)  -> authenticated server confirmed non-empty `my_forecasts.latest`
+          ("empty", None)      -> authenticated server explicitly confirmed empty `my_forecasts`
+          ("unavailable", None)-> lookup failed (non-200, malformed, or incomplete `my_forecasts`)
+        """
+        url = f"{self.base_url}/posts/{int(post_id)}/"
+        try:
+            status, raw, _hdrs = self._transport("GET", url, self._headers(), None, min(self.timeout, 15.0))
+            if status != 200:
+                return "unavailable", None
+            post = json.loads(raw.decode("utf-8"))
+            if not isinstance(post, dict):
+                return "unavailable", None
+            raw_pid = post.get("id")
+            if raw_pid is not None:
+                if isinstance(raw_pid, bool) or int(raw_pid) != int(post_id):
+                    return "unavailable", None
+            q = post.get("question")
+            if not isinstance(q, dict):
+                return "unavailable", None
+            raw_qid = q.get("id")
+            if raw_qid is None or isinstance(raw_qid, bool) or int(raw_qid) != int(question_id):
+                return "unavailable", None
+            mf = q.get("my_forecasts")
+            if isinstance(mf, dict) and isinstance(mf.get("latest"), dict) and mf["latest"]:
+                return "ok", dict(mf["latest"])
+            if _has_existing_my_forecasts(q) is False:
+                return "empty", None
+            return "unavailable", None
+        except Exception:
+            return "unavailable", None
 
     def check_server_has_forecast(self, post_id: int, question_id: int) -> bool | None:
         """Mechanically check `GET /api/posts/{post_id}/` for existing `my_forecasts` after ambiguous error."""
@@ -932,8 +1173,24 @@ class MetaculusBotClient:
             return None
 
     @staticmethod
-    def _validate_private_comment_response(resp_obj: Any, post_id: int, question_id: int) -> bool:
-        """Strictly verify Metaculus private comment object: is_private is True, on_post & included_forecast match."""
+    def _validate_private_comment_response(
+        resp_obj: Any,
+        question: QuestionSpec,
+        *,
+        expected_forecast: dict[str, Any] | None = None,
+        tol: float = 1e-4,
+    ) -> bool:
+        """Strictly verify Metaculus private comment object (compatible with real `ForecastSerializer`).
+
+        Real Metaculus `POST /api/comments/create/` returns `included_forecast` serialized by
+        `ForecastSerializer`, which omits `question_id`/`question` and provides `start_time`,
+        `forecast_values`, etc. We enforce:
+          1. `id` present, `is_private is True`, `on_post == question.post_id`
+          2. `included_forecast` is a non-empty dict
+          3. Any explicit `question_id`/`question`/`post_id`/`question_type` MUST NOT conflict
+          4. `author`/`author_id` and `start_time` (when present) are valid and consistent
+          5. `included_forecast` values & type match `expected_forecast` (or question schema) within tolerance
+        """
         if not isinstance(resp_obj, dict):
             return False
         cid = resp_obj.get("id")
@@ -945,7 +1202,7 @@ class MetaculusBotClient:
         if resp_on_post is None or isinstance(resp_on_post, bool):
             return False
         try:
-            if int(resp_on_post) != int(post_id):
+            if int(resp_on_post) != int(question.post_id):
                 return False
         except (TypeError, ValueError):
             return False
@@ -953,48 +1210,143 @@ class MetaculusBotClient:
         inc = resp_obj.get("included_forecast")
         if not isinstance(inc, dict) or not inc:
             return False
+
+        # Reject any explicit conflicting question_id / question / post_id / question_type
         if "question_id" in inc and inc.get("question_id") is not None:
             inc_qid = inc.get("question_id")
-        elif "question" in inc and inc.get("question") is not None:
+            if isinstance(inc_qid, bool):
+                return False
+            try:
+                if int(inc_qid) != int(question.question_id):
+                    return False
+            except (TypeError, ValueError):
+                return False
+
+        if "question" in inc and inc.get("question") is not None:
             q_field = inc.get("question")
             inc_qid = q_field.get("id") if isinstance(q_field, dict) else q_field
-        else:
-            return False
-        if inc_qid is None or isinstance(inc_qid, bool):
-            return False
-        try:
-            if int(inc_qid) != int(question_id):
+            if inc_qid is None or isinstance(inc_qid, bool):
                 return False
-        except (TypeError, ValueError):
-            return False
+            try:
+                if int(inc_qid) != int(question.question_id):
+                    return False
+            except (TypeError, ValueError):
+                return False
+
         if inc.get("post_id") is not None:
             if isinstance(inc.get("post_id"), bool):
                 return False
             try:
-                if int(inc["post_id"]) != int(post_id):
+                if int(inc["post_id"]) != int(question.post_id):
                     return False
             except (TypeError, ValueError):
                 return False
+
+        if inc.get("question_type") is not None:
+            if str(inc.get("question_type")).strip().lower() != question.question_type:
+                return False
+
+        try:
+            inc_start_ts = _parse_forecast_start_time(inc)
+            exp_start_ts = _parse_forecast_start_time(expected_forecast) if expected_forecast is not None else None
+            comment_author_id = _extract_author_id(resp_obj)
+            inc_author_id = _extract_author_id(inc)
+            exp_author_id = _extract_author_id(expected_forecast) if expected_forecast is not None else None
+        except (TypeError, ValueError):
+            return False
+
+        if inc_start_ts is not None and exp_start_ts is not None:
+            if abs(inc_start_ts - exp_start_ts) > 1.0:
+                return False
+
+        if comment_author_id is not None and inc_author_id is not None and comment_author_id != inc_author_id:
+            return False
+        if exp_author_id is not None:
+            if comment_author_id is not None and comment_author_id != exp_author_id:
+                return False
+            if inc_author_id is not None and inc_author_id != exp_author_id:
+                return False
+
+        inc_vec = _extract_canonical_forecast_vector(question, inc, tol=tol)
+        if inc_vec is None:
+            return False
+
+        if expected_forecast is not None:
+            exp_vec = _extract_canonical_forecast_vector(question, expected_forecast, tol=tol)
+            if exp_vec is None or len(inc_vec) != len(exp_vec):
+                return False
+            if max(abs(a - b) for a, b in zip(inc_vec, exp_vec)) > tol:
+                return False
+
         return True
 
-    def check_server_has_private_comment(self, post_id: int, question_id: int) -> bool | None:
-        """Check `GET /api/comments/?post={post_id}&is_private=true` before crash-recovery comment POST."""
-        qs = urllib.parse.urlencode({"post": int(post_id), "is_private": "true"})
-        url = f"{self.base_url}/comments/?{qs}"
+    def check_server_has_private_comment(
+        self,
+        question: QuestionSpec,
+        *,
+        expected_forecast: dict[str, Any] | None = None,
+        max_pages: int = 20,
+        deadline: float | None = None,
+    ) -> bool | None:
+        """Paginate ALL `GET /api/comments/?post={post_id}&is_private=true` pages before crash-recovery POST.
+
+        Returns:
+          True  -> verified matching private comment exists on server
+          False -> ALL pages cleanly exhausted with HTTP 200 and no matching private comment
+          None  -> UNKNOWN/ambiguous (HTTP 404/error, truncation at `max_pages` with remaining `next`,
+                   cross-origin/cyclic `next`, malformed payload, or deadline reached) — caller MUST halt.
+        """
+        qs = urllib.parse.urlencode({"post": int(question.post_id), "is_private": "true"})
+        current_url: str | None = f"{self.base_url}/comments/?{qs}"
+        parsed_base = urllib.parse.urlparse(self.base_url)
+        visited_urls: set[str] = set()
+
         try:
-            status, raw, _hdrs = self._transport("GET", url, self._headers(), None, min(self.timeout, 15.0))
-            if status == 404:
-                return False
-            if status != 200:
-                return None
-            data = json.loads(raw.decode("utf-8"))
-            items = data.get("results") if isinstance(data, dict) else data
-            if not isinstance(items, list):
-                return None
-            for comment in items:
-                if self._validate_private_comment_response(comment, post_id, question_id):
-                    return True
-            return False
+            for _page in range(max(int(max_pages), 1)):
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                if not current_url or current_url in visited_urls:
+                    return None
+                visited_urls.add(current_url)
+
+                status, raw, _hdrs = self._transport(
+                    "GET", current_url, self._headers(), None, min(self.timeout, 15.0)
+                )
+                # C1: HTTP 404 or any non-200 MUST be treated as UNKNOWN (None), NEVER "confirmed absent"!
+                if status != 200:
+                    return None
+
+                data = json.loads(raw.decode("utf-8"))
+                if isinstance(data, dict):
+                    items = data.get("results")
+                    next_url = data.get("next")
+                elif isinstance(data, list) and _page == 0:
+                    items = data
+                    next_url = None
+                else:
+                    return None
+                if not isinstance(items, list):
+                    return None
+
+                for comment in items:
+                    if self._validate_private_comment_response(
+                        comment, question, expected_forecast=expected_forecast
+                    ):
+                        return True
+
+                if not next_url:
+                    return False
+                if not isinstance(next_url, str) or not next_url.strip():
+                    return None
+
+                resolved_next = urllib.parse.urljoin(current_url, next_url.strip())
+                parsed_next = urllib.parse.urlparse(resolved_next)
+                if (parsed_next.scheme, parsed_next.netloc) != (parsed_base.scheme, parsed_base.netloc):
+                    return None
+                current_url = resolved_next
+
+            # C1: Safety page cap reached while `next` still remains -> UNKNOWN (halt, never duplicate POST!)
+            return None
         except Exception:
             return None
 
@@ -1010,7 +1362,13 @@ class MetaculusBotClient:
             raise HttpStatusError(status)
         return status
 
-    def submit_private_comment(self, question: QuestionSpec, comment_payload: dict[str, Any]) -> int:
+    def submit_private_comment(
+        self,
+        question: QuestionSpec,
+        comment_payload: dict[str, Any],
+        *,
+        expected_forecast: dict[str, Any] | None = None,
+    ) -> int:
         """Validate private comment contract, POST `/api/comments/create/`, and strictly verify HTTP 201 response."""
         if comment_payload.get("is_private") is not True:
             raise ValueError("Mandatory Metaculus rule violated: comment is_private must be True")
@@ -1034,10 +1392,12 @@ class MetaculusBotClient:
         except Exception as exc:
             raise RuntimeError("Private comment response was not valid JSON") from exc
 
-        if not self._validate_private_comment_response(resp_obj, question.post_id, question.question_id):
+        if not self._validate_private_comment_response(
+            resp_obj, question, expected_forecast=expected_forecast
+        ):
             raise RuntimeError(
                 "Private comment HTTP 201 response failed strict verification "
-                "(requires id, is_private=True, matching on_post, and attached included_forecast for question)"
+                "(requires id, is_private=True, matching on_post, and verified included_forecast values)"
             )
         return status
 
@@ -1222,16 +1582,20 @@ class AutonomousBotRunner:
         self,
         envelopes: list[OpenQuestionEnvelope],
     ) -> list[OpenQuestionEnvelope]:
-        """Select exactly 1 eligible question per each of the 4 distinct types for `#32977` smoke test.
+        """Select 1 eligible question per each of the 4 distinct types for `#32977` smoke test.
 
-        Checks ledger `forecast_posted` recovery BEFORE skipping questions with existing server `my_forecasts`.
+        Two-pass priority (C1):
+          1. Prioritize ALL existing `forecast_posted` recovery questions per type FIRST so a new
+             question appearing on page 1 never strands an incomplete recovery or creates a 5th forecast.
+          2. Fill remaining uncovered question types with eligible fresh questions.
         """
-        selected_by_type: dict[str, OpenQuestionEnvelope] = {}
+        recovery_envs: list[OpenQuestionEnvelope] = []
+        covered_types: set[str] = set()
+        fresh_candidates: list[OpenQuestionEnvelope] = []
+
         for env in envelopes:
             q = env.question
             if q.question_type not in SMOKE_REQUIRED_TYPES:
-                continue
-            if q.question_type in selected_by_type:
                 continue
             try:
                 status = self.ledger.get_status(q.question_id, mode=self.mode)
@@ -1247,10 +1611,16 @@ class AutonomousBotRunner:
                 self.last_run_complete = False
                 continue
             if status == "forecast_posted":
-                # C1: Keep for comment-only recovery even when server `my_forecasts` is populated!
-                selected_by_type[q.question_type] = env
-                if len(selected_by_type) == len(SMOKE_REQUIRED_TYPES):
-                    break
+                # C1: Prioritize comment-only recovery even when server `my_forecasts` is populated!
+                recovery_envs.append(env)
+                covered_types.add(q.question_type)
+                continue
+            fresh_candidates.append(env)
+
+        selected_fresh_by_type: dict[str, OpenQuestionEnvelope] = {}
+        for env in fresh_candidates:
+            qtype = env.question.question_type
+            if qtype in covered_types or qtype in selected_fresh_by_type:
                 continue
             if env.has_existing_server_forecast is True:
                 self.firewall.record_duplicate_skip()
@@ -1260,18 +1630,25 @@ class AutonomousBotRunner:
                 self.firewall.record_error()
                 self.last_run_complete = False
                 continue
-            selected_by_type[q.question_type] = env
-            if len(selected_by_type) == len(SMOKE_REQUIRED_TYPES):
+            selected_fresh_by_type[qtype] = env
+            if len(covered_types) + len(selected_fresh_by_type) >= len(SMOKE_REQUIRED_TYPES):
                 break
-        return [selected_by_type[t] for t in SMOKE_REQUIRED_TYPES if t in selected_by_type]
+
+        ordered_fresh = [selected_fresh_by_type[t] for t in SMOKE_REQUIRED_TYPES if t in selected_fresh_by_type]
+        return recovery_envs + ordered_fresh
 
     def _submit_two_phase_or_atomic(
         self,
         q: QuestionSpec,
         forecast_payload: list[dict[str, Any]],
         comment_payload: dict[str, Any],
+        *,
+        deadline: float | None = None,
     ) -> bool:
         """Execute crash-safe two-phase submission (or optional atomic endpoint)."""
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _RunDeadlineExceeded()
+
         if self.use_atomic_endpoint:
             try:
                 status = self.metaculus.submit_forecast_and_comment_atomic(q, forecast_payload, comment_payload)
@@ -1379,8 +1756,14 @@ class AutonomousBotRunner:
         )
         self.firewall.record_http_success(fc_status)
 
-        # Phase 2: POST mandatory private comment (HTTP 201 + attachment verification required)
-        cm_status = self.metaculus.submit_private_comment(q, comment_payload)
+        # L1: If deadline elapsed after forecast acceptance, stop cleanly while preserving `forecast_posted`!
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _RunDeadlineExceeded()
+
+        # Phase 2: POST mandatory private comment (HTTP 201 + ForecastSerializer value/type verification)
+        cm_status = self.metaculus.submit_private_comment(
+            q, comment_payload, expected_forecast=forecast_payload[0]
+        )
         self.firewall.record_http_success(cm_status)
         self.ledger.mark_comment_submitted(
             question_id=q.question_id,
@@ -1393,14 +1776,35 @@ class AutonomousBotRunner:
         self.firewall.record_submission()
         return True
 
-    def _recover_missing_comment(self, q: QuestionSpec) -> bool:
+    def _recover_missing_comment(
+        self,
+        q: QuestionSpec,
+        *,
+        envelope_latest_forecast: dict[str, Any] | None = None,
+        deadline: float | None = None,
+    ) -> bool:
         """Recover ONLY the missing private comment for a previously `forecast_posted` question.
 
-        First checks existing private comments on the server so an already-created comment is never duplicated.
+        Verifies authenticated server `my_forecasts.latest`, paginates ALL existing private comments
+        (halting on 404/error/truncation), and posts only if confirmed absent without re-posting forecast.
         """
-        has_comment = self.metaculus.check_server_has_private_comment(q.post_id, q.question_id)
-        if has_comment is None:
-            raise RuntimeError("Could not verify existing server private comments during crash recovery")
+        fc_state, latest_fc = self.metaculus.fetch_server_latest_forecast(q.post_id, q.question_id)
+        if fc_state == "ok" and latest_fc is not None:
+            expected_fc = latest_fc
+        elif fc_state == "unavailable" and envelope_latest_forecast is not None:
+            expected_fc = envelope_latest_forecast
+        else:
+            raise RuntimeError("Could not verify authenticated server forecast during crash recovery")
+
+        if _extract_canonical_forecast_vector(q, expected_fc) is None:
+            raise RuntimeError("Authenticated server forecast failed type/value validation during recovery")
+
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _RunDeadlineExceeded()
+
+        has_comment = self.metaculus.check_server_has_private_comment(
+            q, expected_forecast=expected_fc, deadline=deadline
+        )
         if has_comment is True:
             self.ledger.mark_comment_submitted(
                 question_id=q.question_id,
@@ -1412,6 +1816,10 @@ class AutonomousBotRunner:
             )
             self.firewall.record_submission()
             return True
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _RunDeadlineExceeded()
+        if has_comment is None:
+            raise RuntimeError("Could not verify existing server private comments during crash recovery")
 
         recovery_payload = build_private_comment_payload(
             q,
@@ -1422,7 +1830,9 @@ class AutonomousBotRunner:
             ),
             forecast_display="Attached via included_forecast (crash recovery).",
         )
-        cm_status = self.metaculus.submit_private_comment(q, recovery_payload)
+        cm_status = self.metaculus.submit_private_comment(
+            q, recovery_payload, expected_forecast=expected_fc
+        )
         self.firewall.record_http_success(cm_status)
         self.ledger.mark_comment_submitted(
             question_id=q.question_id,
@@ -1469,7 +1879,7 @@ class AutonomousBotRunner:
                     max_pages=10,
                     deadline=deadline,
                 )
-                if getattr(self.metaculus, "last_fetch_timed_out", False):
+                if getattr(self.metaculus, "last_fetch_timed_out", False) or time.monotonic() >= deadline:
                     self.last_run_complete = False
             except Exception:
                 self.firewall.record_error()
@@ -1481,6 +1891,22 @@ class AutonomousBotRunner:
             if len(envelopes) < len(SMOKE_REQUIRED_TYPES):
                 # Cannot guarantee all 4 distinct types on #32977 -> incomplete smoke run
                 self.last_run_complete = False
+        elif self.mode == "live-tournament" and envelopes:
+            # C1: Prioritize pending `forecast_posted` recoveries ahead of fresh questions
+            recovery_live: list[OpenQuestionEnvelope] = []
+            other_live: list[OpenQuestionEnvelope] = []
+            for env in envelopes:
+                try:
+                    st = self.ledger.get_status(env.question.question_id, mode=self.mode)
+                except Exception:
+                    self.firewall.record_error()
+                    self.last_run_complete = False
+                    return self.firewall.emit_summary()
+                if st == "forecast_posted":
+                    recovery_live.append(env)
+                else:
+                    other_live.append(env)
+            envelopes = recovery_live + other_live
 
         # Step 3: Process questions with strict crash-safe idempotency, budget reservation & deadline guard
         processed = 0
@@ -1517,9 +1943,16 @@ class AutonomousBotRunner:
                 self.firewall.record_attempt()
                 processed += 1
                 try:
-                    self._recover_missing_comment(q)
+                    self._recover_missing_comment(
+                        q,
+                        envelope_latest_forecast=env.latest_server_forecast,
+                        deadline=deadline,
+                    )
                     if self.mode == "bot-testing-area":
                         self.smoke_types_completed.add(q.question_type)
+                except _RunDeadlineExceeded:
+                    self.last_run_complete = False
+                    break
                 except Exception:
                     self.firewall.record_error()
                     self.last_run_complete = False
@@ -1574,6 +2007,8 @@ class AutonomousBotRunner:
                     background=env.background,
                     enable_market_lookup=self.enable_market_lookup,
                 )
+                if time.monotonic() >= deadline:
+                    raise _RunDeadlineExceeded()
                 result = self.committee.forecast(
                     q,
                     briefing,
@@ -1581,10 +2016,18 @@ class AutonomousBotRunner:
                     min_credits_usd=self.min_credits_usd,
                     estimated_call_cost_usd=self.estimated_call_cost_usd,
                 )
+                # L1: Enforce deadline right after committee inference BEFORE posting any new forecast
+                if time.monotonic() >= deadline:
+                    raise _RunDeadlineExceeded()
                 forecast_payload, comment_payload = self._build_payloads(result)
-                self._submit_two_phase_or_atomic(q, forecast_payload, comment_payload)
+                self._submit_two_phase_or_atomic(
+                    q, forecast_payload, comment_payload, deadline=deadline
+                )
                 if self.mode == "bot-testing-area":
                     self.smoke_types_completed.add(q.question_type)
+            except _RunDeadlineExceeded:
+                self.last_run_complete = False
+                break
             except BudgetExhaustedError as exc:
                 self.firewall.update_credits(exc.remaining)
                 if exc.is_api_error:
@@ -1601,10 +2044,15 @@ class AutonomousBotRunner:
         if self.mode == "bot-testing-area" and self.smoke_types_completed != set(SMOKE_REQUIRED_TYPES):
             self.last_run_complete = False
 
-        # Refresh credits_remaining cleanly ONLY in write modes when not already halted
+        # L1: Final deadline check BEFORE summary & optional credits refresh
+        if self.mode != "dry-run" and time.monotonic() >= deadline:
+            self.last_run_complete = False
+
+        # Refresh credits_remaining cleanly ONLY in write modes when not already halted or past deadline
         if (
             self.mode != "dry-run"
             and not self.firewall.summary.budget_halted
+            and time.monotonic() < deadline
             and self.committee.client.is_configured
         ):
             try:
@@ -1612,6 +2060,8 @@ class AutonomousBotRunner:
                 self.firewall.update_credits(ks.limit_remaining)
             except Exception:
                 pass
+            if time.monotonic() >= deadline:
+                self.last_run_complete = False
 
         return self.firewall.emit_summary()
 

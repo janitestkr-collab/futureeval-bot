@@ -56,7 +56,8 @@ jobs:
         run: |
           python -I -B -X utf8 scripts/run_bot.py --mode dry-run
 
-  # Job 2: Unscored Bot Testing Area (#32977) smoke test — strictly gated on main + ENABLE_SMOKE_BOT == 'true'
+  # Job 2: Unscored Bot Testing Area (#32977) smoke test — strictly gated on exact refs/heads/main + ENABLE_SMOKE_BOT == 'true'
+  # Configure the GitHub `smoke-testing` environment deployment branch rule to allow only exact `main`.
   smoke_test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -69,6 +70,23 @@ jobs:
       (inputs.tournament_id == '32977' || inputs.tournament_id == 'bot-testing-area')
 
     steps:
+      - name: Enforce exact case-sensitive refs/heads/main branch gate
+        id: ref_gate
+        run: |
+          if ! [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo '{"error_code":"ERR_INVALID_BRANCH_REF"}'
+            exit 1
+          fi
+
+      - name: Validate explicit smoke tournament ID (zero secrets)
+        env:
+          BOT_TOURNAMENT: ${{ inputs.tournament_id }}
+        run: |
+          if [ -z "$BOT_TOURNAMENT" ] || { [ "$BOT_TOURNAMENT" != "32977" ] && [ "$BOT_TOURNAMENT" != "bot-testing-area" ]; }; then
+            echo '{"error_code":"ERR_INVALID_SMOKE_TOURNAMENT"}'
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -85,21 +103,6 @@ jobs:
           restore-keys: |
             futureeval-smoke-ledger-${{ github.ref_name }}-
 
-      - name: Validate required smoke secrets and explicit tournament ID
-        env:
-          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          BOT_TOURNAMENT: ${{ inputs.tournament_id }}
-        run: |
-          if [ -z "$BOT_TOURNAMENT" ] || { [ "$BOT_TOURNAMENT" != "32977" ] && [ "$BOT_TOURNAMENT" != "bot-testing-area" ]; }; then
-            echo '{"error_code":"ERR_INVALID_SMOKE_TOURNAMENT"}'
-            exit 1
-          fi
-          if [ -z "$METACULUS_TOKEN" ] || [ -z "$OPENROUTER_API_KEY" ]; then
-            echo '{"error_code":"ERR_MISSING_SECRETS"}'
-            exit 1
-          fi
-
       - name: Execute #32977 4-Type Smoke Test (Blind Telemetry Only)
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -110,6 +113,10 @@ jobs:
           BOT_TOURNAMENT: ${{ inputs.tournament_id }}
           MIN_CREDITS_USD: ${{ vars.MIN_CREDITS_USD || '5.0' }}
         run: |
+          if [ -z "$METACULUS_TOKEN" ] || [ -z "$OPENROUTER_API_KEY" ]; then
+            echo '{"error_code":"ERR_MISSING_SECRETS"}'
+            exit 1
+          fi
           mkdir -p state
           python -I -B -X utf8 scripts/run_bot.py \
             --mode "bot-testing-area" \
@@ -120,13 +127,14 @@ jobs:
             --timeout-seconds 600
 
       - name: Persist keyed HMAC-SHA256 smoke ledger even on partial failure
-        if: always()
+        if: always() && steps.ref_gate.outcome == 'success'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: state/
           key: futureeval-smoke-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-  # Job 3: Autonomous Live Tournament — strictly gated on main + ENABLE_LIVE_BOT == 'true' + TARGET_TOURNAMENT match
+  # Job 3: Autonomous Live Tournament — strictly gated on exact refs/heads/main + ENABLE_LIVE_BOT == 'true' + TARGET_TOURNAMENT match
+  # Configure the GitHub `live-tournament` environment deployment branch rule to allow only exact `main`.
   live_forecast:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -147,6 +155,29 @@ jobs:
       )
 
     steps:
+      - name: Enforce exact case-sensitive refs/heads/main branch gate
+        id: ref_gate
+        run: |
+          if ! [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo '{"error_code":"ERR_INVALID_BRANCH_REF"}'
+            exit 1
+          fi
+
+      - name: Validate pinned TARGET_TOURNAMENT (zero secrets)
+        env:
+          TARGET_TOURNAMENT_VAR: ${{ vars.TARGET_TOURNAMENT }}
+          BOT_TOURNAMENT: ${{ github.event_name == 'workflow_dispatch' && inputs.tournament_id || vars.TARGET_TOURNAMENT }}
+        run: |
+          if [ -z "$TARGET_TOURNAMENT_VAR" ] || [ "$BOT_TOURNAMENT" != "$TARGET_TOURNAMENT_VAR" ]; then
+            echo '{"error_code":"ERR_TOURNAMENT_TARGET_MISMATCH"}'
+            exit 1
+          fi
+          BOT_LOWER=$(printf '%s' "$BOT_TOURNAMENT" | tr '[:upper:]' '[:lower:]')
+          if [ "$BOT_LOWER" = "32977" ] || [ "$BOT_LOWER" = "bot-testing-area" ]; then
+            echo '{"error_code":"ERR_TESTING_TARGET_FORBIDDEN_IN_LIVE"}'
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -163,26 +194,6 @@ jobs:
           restore-keys: |
             futureeval-live-ledger-${{ github.ref_name }}-
 
-      - name: Validate required live secrets and pinned TARGET_TOURNAMENT
-        env:
-          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          TARGET_TOURNAMENT_VAR: ${{ vars.TARGET_TOURNAMENT }}
-          BOT_TOURNAMENT: ${{ github.event_name == 'workflow_dispatch' && inputs.tournament_id || vars.TARGET_TOURNAMENT }}
-        run: |
-          if [ -z "$TARGET_TOURNAMENT_VAR" ] || [ "$BOT_TOURNAMENT" != "$TARGET_TOURNAMENT_VAR" ]; then
-            echo '{"error_code":"ERR_TOURNAMENT_TARGET_MISMATCH"}'
-            exit 1
-          fi
-          if [ "$BOT_TOURNAMENT" = "32977" ] || [ "$BOT_TOURNAMENT" = "bot-testing-area" ]; then
-            echo '{"error_code":"ERR_TESTING_TARGET_FORBIDDEN_IN_LIVE"}'
-            exit 1
-          fi
-          if [ -z "$METACULUS_TOKEN" ] || [ -z "$OPENROUTER_API_KEY" ]; then
-            echo '{"error_code":"ERR_MISSING_SECRETS"}'
-            exit 1
-          fi
-
       - name: Execute Zero-HITL Live Tournament Cycle (Blind Telemetry Only)
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -193,6 +204,10 @@ jobs:
           BOT_TOURNAMENT: ${{ vars.TARGET_TOURNAMENT }}
           MIN_CREDITS_USD: ${{ vars.MIN_CREDITS_USD || '5.0' }}
         run: |
+          if [ -z "$METACULUS_TOKEN" ] || [ -z "$OPENROUTER_API_KEY" ]; then
+            echo '{"error_code":"ERR_MISSING_SECRETS"}'
+            exit 1
+          fi
           mkdir -p state
           python -I -B -X utf8 scripts/run_bot.py \
             --mode "live-tournament" \
@@ -203,7 +218,7 @@ jobs:
             --timeout-seconds 600
 
       - name: Persist keyed HMAC-SHA256 live ledger even on partial failure
-        if: always()
+        if: always() && steps.ref_gate.outcome == 'success'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: state/

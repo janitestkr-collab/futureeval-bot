@@ -134,7 +134,11 @@ class _MockEcosystem:
         forecast_status_sequence: list[int] | None = None,
         post_detail_by_id: dict[int, dict] | None = None,
         existing_comments_by_post: dict[int, list[dict]] | None = None,
+        comments_pages_by_post: dict[int, list[dict]] | None = None,
+        comments_get_status_by_post: dict[int, int] | None = None,
         custom_comment_response: dict | None = None,
+        forecast_serializer_values_only: bool = True,
+        on_transport_event: object = None,
     ) -> None:
         self.credits_sequence = list(credits_sequence if credits_sequence is not None else [85.0])
         self.credits_idx = 0
@@ -149,14 +153,56 @@ class _MockEcosystem:
         self.existing_comments_by_post: dict[int, list[dict]] = {
             k: list(v) for k, v in (existing_comments_by_post or {}).items()
         }
+        self.comments_pages_by_post: dict[int, list[dict]] = {
+            k: list(v) for k, v in (comments_pages_by_post or {}).items()
+        }
+        self.comments_get_status_by_post: dict[int, int] = dict(comments_get_status_by_post or {})
         self.custom_comment_response = custom_comment_response
+        self.forecast_serializer_values_only = forecast_serializer_values_only
+        self.on_transport_event = on_transport_event
         self.submitted_forecasts: list[list[dict]] = []
         self.submitted_comments: list[dict] = []
         self.atomic_submissions: list[dict] = []
         self.get_posts_calls: int = 0
+        self.get_comments_calls: int = 0
         self.openrouter_calls: int = 0
         self.key_calls: int = 0
         self._post_to_qid: dict[int, int] = {91001: 90101, 91002: 90102, 91003: 90103, 91004: 90104}
+        self._qid_to_post: dict[int, int] = {90101: 91001, 90102: 91002, 90103: 91003, 90104: 91004}
+        self._post_templates: dict[int, dict] = {
+            p["id"]: json.loads(json.dumps(p)) for p in _sample_4_type_api_posts()["results"]
+        }
+        self._latest_forecast_by_post: dict[int, dict] = {}
+        self._author_id: int = 4242
+
+    def _serialize_real_forecast(self, post_id: int, fc_entry: dict) -> dict:
+        """Build a real Metaculus `ForecastSerializer`-shaped dict (NO `question_id`, NO `question`)."""
+        post_tmpl = self._post_templates.get(post_id, {})
+        q_tmpl = post_tmpl.get("question", {})
+        ts = 1765600000.0 + len(self.submitted_forecasts)
+        out: dict = {
+            "start_time": ts,
+            "end_time": None,
+            "author_id": self._author_id,
+            "method": "api",
+        }
+        if "probability_yes" in fc_entry:
+            p = float(fc_entry["probability_yes"])
+            out["forecast_values"] = [round(1.0 - p, 10), round(p, 10)]
+            if not self.forecast_serializer_values_only:
+                out["probability_yes"] = p
+        elif "probability_yes_per_category" in fc_entry:
+            opts = q_tmpl.get("options") or list(fc_entry["probability_yes_per_category"].keys())
+            cat_map = fc_entry["probability_yes_per_category"]
+            out["forecast_values"] = [float(cat_map[o]) for o in opts]
+            if not self.forecast_serializer_values_only:
+                out["probability_yes_per_category"] = dict(cat_map)
+        elif "continuous_cdf" in fc_entry:
+            cdf = list(fc_entry["continuous_cdf"])
+            out["forecast_values"] = cdf
+            if not self.forecast_serializer_values_only:
+                out["continuous_cdf"] = cdf
+        return out
 
     def _next_credit(self) -> object:
         val = self.credits_sequence[min(self.credits_idx, len(self.credits_sequence) - 1)]
@@ -165,6 +211,8 @@ class _MockEcosystem:
         return val
 
     def transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float):
+        if callable(self.on_transport_event):
+            self.on_transport_event(method, url)
         # 1) Metaculus API
         if "metaculus.com/api/posts/?" in url and method == "GET":
             page_idx = self.get_posts_calls
@@ -179,21 +227,40 @@ class _MockEcosystem:
                     qid = post["question"].get("id")
                     if isinstance(pid, int) and isinstance(qid, int):
                         self._post_to_qid[pid] = qid
+                        self._qid_to_post[qid] = pid
+                        self._post_templates[pid] = json.loads(json.dumps(post))
             return 200, json.dumps(payload).encode("utf-8"), {"content-type": "application/json"}
 
         if "metaculus.com/api/posts/" in url and method == "GET":
             tail = url.rstrip("/").rsplit("/", 1)[-1]
-            if tail.isdigit() and int(tail) in self.post_detail_by_id:
-                return 200, json.dumps(self.post_detail_by_id[int(tail)]).encode("utf-8"), {"content-type": "application/json"}
+            if tail.isdigit():
+                pid = int(tail)
+                if pid in self.post_detail_by_id:
+                    return 200, json.dumps(self.post_detail_by_id[pid]).encode("utf-8"), {"content-type": "application/json"}
+                if pid in self._latest_forecast_by_post and pid in self._post_templates:
+                    post_copy = json.loads(json.dumps(self._post_templates[pid]))
+                    fc_ser = dict(self._latest_forecast_by_post[pid])
+                    post_copy["question"]["my_forecasts"] = {"latest": fc_ser, "history": [fc_ser]}
+                    return 200, json.dumps(post_copy).encode("utf-8"), {"content-type": "application/json"}
             return 404, b'{"detail":"not found"}', {"content-type": "application/json"}
 
         if "metaculus.com/api/comments/?" in url and method == "GET":
             import urllib.parse as _up
 
+            self.get_comments_calls += 1
             qs = _up.parse_qs(_up.urlparse(url).query)
             pid = int(qs.get("post", ["0"])[0])
+            if pid in self.comments_get_status_by_post:
+                st = self.comments_get_status_by_post[pid]
+                if st != 200:
+                    return st, b'{"detail":"comments lookup error"}', {"content-type": "application/json"}
+            if pid in self.comments_pages_by_post:
+                page_no = int(qs.get("page", ["1"])[0])
+                pages = self.comments_pages_by_post[pid]
+                page_obj = pages[min(max(page_no - 1, 0), len(pages) - 1)]
+                return 200, json.dumps(page_obj).encode("utf-8"), {"content-type": "application/json"}
             items = self.existing_comments_by_post.get(pid, [])
-            return 200, json.dumps({"results": items}).encode("utf-8"), {"content-type": "application/json"}
+            return 200, json.dumps({"next": None, "results": items}).encode("utf-8"), {"content-type": "application/json"}
 
         if "metaculus.com/api/questions/bulk-forecast-comment/" in url and method == "POST":
             payload = json.loads(body.decode("utf-8"))
@@ -206,6 +273,11 @@ class _MockEcosystem:
             if st != 201:
                 return st, b'{"detail":"forecast error"}', {"content-type": "application/json"}
             self.submitted_forecasts.append(payload)
+            if payload and isinstance(payload[0], dict) and "question" in payload[0]:
+                qid = int(payload[0]["question"])
+                pid = self._qid_to_post.get(qid)
+                if pid is not None:
+                    self._latest_forecast_by_post[pid] = self._serialize_real_forecast(pid, payload[0])
             return 201, b'{"ok": true}', {"content-type": "application/json"}
 
         if "metaculus.com/api/comments/create/" in url and method == "POST":
@@ -217,16 +289,15 @@ class _MockEcosystem:
             if self.custom_comment_response is not None:
                 return 201, json.dumps(self.custom_comment_response).encode("utf-8"), {"content-type": "application/json"}
             on_post = int(payload["on_post"])
-            qid = self._post_to_qid.get(on_post, 90101)
+            fc_ser = self._latest_forecast_by_post.get(on_post)
+            if fc_ser is None:
+                fc_ser = {"start_time": 1765600000.0, "end_time": None, "author_id": self._author_id, "forecast_values": [0.42, 0.58]}
             resp_obj = {
                 "id": 555 + len(self.submitted_comments),
                 "on_post": on_post,
+                "author": {"id": self._author_id},
                 "is_private": True,
-                "included_forecast": (
-                    {"id": 900 + len(self.submitted_comments), "question_id": qid}
-                    if self.comment_attached
-                    else None
-                ),
+                "included_forecast": (dict(fc_ser) if self.comment_attached else None),
             }
             self.existing_comments_by_post.setdefault(on_post, []).append(resp_obj)
             return 201, json.dumps(resp_obj).encode("utf-8"), {"content-type": "application/json"}
@@ -641,7 +712,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             token="tok",
             transport=lambda *a: (
                 201,
-                b'{"id":1,"on_post":2,"is_private":true,"included_forecast":{"id":1,"question_id":1}}',
+                b'{"id":1,"on_post":2,"is_private":true,"included_forecast":{"start_time":1765600000.0,"forecast_values":[0.5,0.5]}}',
                 {},
             ),
         )
@@ -665,8 +736,8 @@ class TestBotRunnerE2E(unittest.TestCase):
             page_empty = {"next": None, "results": [_sample_4_type_api_posts()["results"][0]]}
             page_populated = json.loads(json.dumps(page_empty))
             page_populated["results"][0]["question"]["my_forecasts"] = {
-                "latest": {"id": 777, "probability_yes": 0.58},
-                "history": [{"id": 777, "start_time": 1700000000}],
+                "latest": {"start_time": 1765600001.0, "end_time": None, "author_id": 4242, "forecast_values": [0.42, 0.58]},
+                "history": [{"start_time": 1765600001.0, "end_time": None, "author_id": 4242, "forecast_values": [0.42, 0.58]}],
             }
             eco_live = _MockEcosystem(
                 credits_sequence=[80.0],
@@ -696,8 +767,8 @@ class TestBotRunnerE2E(unittest.TestCase):
             smoke_posts = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)
             smoke_pop = json.loads(json.dumps(smoke_posts))
             smoke_pop["results"][0]["question"]["my_forecasts"] = {
-                "latest": {"id": 888},
-                "history": [{"id": 888}],
+                "latest": {"start_time": 1765600001.0, "end_time": None, "author_id": 4242, "forecast_values": [0.42, 0.58]},
+                "history": [{"start_time": 1765600001.0, "end_time": None, "author_id": 4242, "forecast_values": [0.42, 0.58]}],
             }
             eco_smoke = _MockEcosystem(
                 credits_sequence=[80.0],
@@ -730,7 +801,20 @@ class TestBotRunnerE2E(unittest.TestCase):
                 credits_sequence=[80.0],
                 posts_pages=[page_populated],
                 existing_comments_by_post={
-                    91001: [{"id": 999, "on_post": 91001, "is_private": True, "included_forecast": {"id": 1, "question_id": 90101}}]
+                    91001: [
+                        {
+                            "id": 999,
+                            "on_post": 91001,
+                            "author": {"id": 4242},
+                            "is_private": True,
+                            "included_forecast": {
+                                "start_time": 1765600001.0,
+                                "end_time": None,
+                                "author_id": 4242,
+                                "forecast_values": [0.42, 0.58],
+                            },
+                        }
+                    ]
                 },
             )
             rcm = self._build_runner(eco_existing_cm, ledger_dup_cm, stream=io.StringIO())
@@ -875,11 +959,14 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(s_ver["submitted"], 1)
             self.assertEqual(s_ver["errors"], 0)
 
-            # H2: Bad comment HTTP 201 responses (missing is_private, wrong on_post, wrong question_id) rejected!
+            # H2: Bad comment HTTP 201 responses (missing is_private, wrong on_post, wrong question_id, wrong value/type/author) rejected!
             bad_comment_responses = (
-                {"id": 10, "on_post": 91001, "included_forecast": {"id": 1, "question_id": 90101}},  # missing is_private
-                {"id": 11, "on_post": 99999, "is_private": True, "included_forecast": {"id": 1, "question_id": 90101}},  # wrong on_post
-                {"id": 12, "on_post": 91001, "is_private": True, "included_forecast": {"id": 1, "question_id": 99999}},  # wrong question_id
+                {"id": 10, "on_post": 91001, "included_forecast": {"start_time": 1765600001.0, "forecast_values": [0.42, 0.58]}},  # missing is_private
+                {"id": 11, "on_post": 99999, "is_private": True, "included_forecast": {"start_time": 1765600001.0, "forecast_values": [0.42, 0.58]}},  # wrong on_post
+                {"id": 12, "on_post": 91001, "is_private": True, "included_forecast": {"start_time": 1765600001.0, "question_id": 99999, "forecast_values": [0.42, 0.58]}},  # wrong question_id
+                {"id": 13, "on_post": 91001, "is_private": True, "included_forecast": {"start_time": 1765600001.0, "forecast_values": [0.90, 0.10]}},  # mismatched probability
+                {"id": 14, "on_post": 91001, "is_private": True, "included_forecast": {"start_time": 1765600001.0, "forecast_values": [0.5, 0.3, 0.2]}},  # wrong type length
+                {"id": 15, "on_post": 91001, "is_private": True, "author": {"id": 9999}, "included_forecast": {"start_time": 1765600001.0, "author_id": 4242, "forecast_values": [0.42, 0.58]}},  # mismatched author
             )
             single_page = {"next": None, "results": [_sample_4_type_api_posts()["results"][0]]}
             for idx, bad_resp in enumerate(bad_comment_responses):
@@ -912,6 +999,338 @@ class TestBotRunnerE2E(unittest.TestCase):
         self.assertEqual(buf_err.getvalue(), "")
         self.assertEqual(json.loads(buf_out.getvalue().strip()), {"error_code": "ERR_INVALID_CONFIG"})
         self.assertNotIn("SUPER_SECRET_INVALID_MODE", buf_out.getvalue())
+
+    def test_h2_real_forecast_serializer_no_question_id_4types_and_idempotent_rerun(self) -> None:
+        """H2 regression: real Metaculus ForecastSerializer (NO question_id/question) succeeds on all 4 types & re-run = 0 POSTs."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger_path = Path(tmpdir) / "real_fc_ser.sqlite3"
+            posts_32977 = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)
+            eco = _MockEcosystem(
+                credits_sequence=[90.0],
+                posts_pages=[posts_32977],
+                forecast_serializer_values_only=True,
+            )
+
+            # Run 1: all 4 types submit forecast + private comment with ForecastSerializer-shaped included_forecast (no question_id)
+            r1 = self._build_runner(
+                eco, ledger_path, mode="bot-testing-area", tournament="32977", max_questions=4, stream=io.StringIO()
+            )
+            s1 = r1.run()
+            self.assertEqual(len(eco.submitted_forecasts), 4)
+            self.assertEqual(len(eco.submitted_comments), 4)
+            self.assertEqual(s1["submitted"], 4)
+            self.assertEqual(s1["errors"], 0)
+            self.assertTrue(r1.last_run_complete)
+            self.assertEqual(r1.smoke_types_completed, set(SMOKE_REQUIRED_TYPES))
+            # Confirm stored server comments genuinely omit question_id and question
+            for pid in (91001, 91002, 91003, 91004):
+                inc = eco.existing_comments_by_post[pid][0]["included_forecast"]
+                self.assertNotIn("question_id", inc)
+                self.assertNotIn("question", inc)
+                self.assertIn("forecast_values", inc)
+                self.assertIn("start_time", inc)
+
+            # Run 2: same ledger + server returns populated my_forecasts & existing comments -> 0 extra POSTs!
+            populated_posts = json.loads(json.dumps(posts_32977))
+            for post in populated_posts["results"]:
+                pid = post["id"]
+                fc_ser = dict(eco._latest_forecast_by_post[pid])
+                post["question"]["my_forecasts"] = {"latest": fc_ser, "history": [fc_ser]}
+            eco.posts_pages = [populated_posts]
+            eco.get_posts_calls = 0
+
+            r2 = self._build_runner(
+                eco, ledger_path, mode="bot-testing-area", tournament="32977", max_questions=4, stream=io.StringIO()
+            )
+            s2 = r2.run()
+            self.assertEqual(len(eco.submitted_forecasts), 4)  # 0 extra forecast POSTs
+            self.assertEqual(len(eco.submitted_comments), 4)   # 0 extra comment POSTs
+            self.assertEqual(s2["submitted"], 0)
+            self.assertEqual(s2["skipped_duplicate"], 4)
+            self.assertEqual(s2["errors"], 0)
+
+            # Run 3: Crash-recovery ledger (all 4 `forecast_posted` while server already saved all 4 ForecastSerializer comments)
+            recovery_ledger = Path(tmpdir) / "real_fc_ser_recov.sqlite3"
+            led = ForecastLedger(recovery_ledger, hmac_key="unit-test-hmac-secret")
+            for pid, qid in ((91001, 90101), (91002, 90102), (91003, 90103), (91004, 90104)):
+                led.record_forecast_posted(
+                    question_id=qid, post_id=pid, mode="bot-testing-area", tournament="32977", forecast_http_status=201
+                )
+            eco.get_posts_calls = 0
+            r3 = self._build_runner(
+                eco, recovery_ledger, mode="bot-testing-area", tournament="32977", max_questions=4, stream=io.StringIO()
+            )
+            s3 = r3.run()
+            self.assertEqual(len(eco.submitted_forecasts), 4)  # 0 extra forecast POSTs
+            self.assertEqual(len(eco.submitted_comments), 4)   # 0 extra comment POSTs (matched existing ForecastSerializer comments!)
+            self.assertEqual(s3["submitted"], 4)
+            self.assertEqual(s3["errors"], 0)
+            self.assertTrue(r3.last_run_complete)
+
+    def test_c1_comment_404_truncation_pagination_and_smoke_recovery_priority(self) -> None:
+        """C1 regressions: comment 404/truncation halt (0 duplicate POSTs), multi-page match, and recovery priority over new page-1 question."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_posts = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)
+            fc_bin = {"start_time": 1765600001.0, "end_time": None, "author_id": 4242, "forecast_values": [0.42, 0.58]}
+            pop_bin_post = json.loads(json.dumps(base_posts["results"][0]))
+            pop_bin_post["question"]["my_forecasts"] = {"latest": fc_bin, "history": [fc_bin]}
+
+            # 1) GET /api/comments/ returns 404 -> UNKNOWN/ambiguous -> error & 0 duplicate comment POSTs!
+            led_404 = Path(tmpdir) / "cm404.sqlite3"
+            ForecastLedger(led_404, hmac_key="unit-test-hmac-secret").record_forecast_posted(
+                question_id=90101, post_id=91001, mode="live-tournament", tournament="minibench-sim", forecast_http_status=201
+            )
+            live_pop_bin = json.loads(json.dumps(_sample_4_type_api_posts()["results"][0]))
+            live_pop_bin["question"]["my_forecasts"] = {"latest": fc_bin, "history": [fc_bin]}
+            eco_404 = _MockEcosystem(
+                credits_sequence=[80.0],
+                posts_pages=[{"next": None, "results": [live_pop_bin]}],
+                post_detail_by_id={91001: live_pop_bin},
+                comments_get_status_by_post={91001: 404},
+            )
+            r404 = self._build_runner(eco_404, led_404, stream=io.StringIO())
+            s404 = r404.run()
+            self.assertEqual(len(eco_404.submitted_comments), 0)
+            self.assertEqual(s404["submitted"], 0)
+            self.assertGreaterEqual(s404["errors"], 1)
+            self.assertFalse(r404.last_run_complete)
+            self.assertEqual(
+                ForecastLedger(led_404, hmac_key="unit-test-hmac-secret").get_status(90101, mode="live-tournament"),
+                "forecast_posted",
+            )
+
+            # 2) Multi-page GET /api/comments/: matching comment is on page 2 -> follows `next`, 0 duplicate POSTs!
+            led_p2 = Path(tmpdir) / "cmp2.sqlite3"
+            ForecastLedger(led_p2, hmac_key="unit-test-hmac-secret").record_forecast_posted(
+                question_id=90101, post_id=91001, mode="live-tournament", tournament="minibench-sim", forecast_http_status=201
+            )
+            unrelated_cm = {"id": 101, "on_post": 91001, "author": {"id": 4242}, "is_private": True, "included_forecast": None}
+            matching_cm = {"id": 102, "on_post": 91001, "author": {"id": 4242}, "is_private": True, "included_forecast": fc_bin}
+            eco_p2 = _MockEcosystem(
+                credits_sequence=[80.0],
+                posts_pages=[{"next": None, "results": [live_pop_bin]}],
+                post_detail_by_id={91001: live_pop_bin},
+                comments_pages_by_post={
+                    91001: [
+                        {"next": "https://www.metaculus.com/api/comments/?post=91001&is_private=true&page=2", "results": [unrelated_cm]},
+                        {"next": None, "results": [matching_cm]},
+                    ]
+                },
+            )
+            rp2 = self._build_runner(eco_p2, led_p2, stream=io.StringIO())
+            sp2 = rp2.run()
+            self.assertEqual(eco_p2.get_comments_calls, 2)
+            self.assertEqual(len(eco_p2.submitted_comments), 0)
+            self.assertEqual(sp2["submitted"], 1)
+            self.assertEqual(sp2["errors"], 0)
+            self.assertEqual(
+                ForecastLedger(led_p2, hmac_key="unit-test-hmac-secret").get_status(90101, mode="live-tournament"),
+                "submitted",
+            )
+
+            # 3) Truncated pagination (`next` still non-empty after safety page cap) -> UNKNOWN -> 0 duplicate POSTs!
+            led_trunc = Path(tmpdir) / "cmtrunc.sqlite3"
+            ForecastLedger(led_trunc, hmac_key="unit-test-hmac-secret").record_forecast_posted(
+                question_id=90101, post_id=91001, mode="live-tournament", tournament="minibench-sim", forecast_http_status=201
+            )
+            endless_pages = [
+                {
+                    "next": f"https://www.metaculus.com/api/comments/?post=91001&is_private=true&page={i + 2}",
+                    "results": [unrelated_cm],
+                }
+                for i in range(25)
+            ]
+            eco_trunc = _MockEcosystem(
+                credits_sequence=[80.0],
+                posts_pages=[{"next": None, "results": [live_pop_bin]}],
+                post_detail_by_id={91001: live_pop_bin},
+                comments_pages_by_post={91001: endless_pages},
+            )
+            rtrunc = self._build_runner(eco_trunc, led_trunc, stream=io.StringIO())
+            strunc = rtrunc.run()
+            self.assertEqual(eco_trunc.get_comments_calls, 20)
+            self.assertEqual(len(eco_trunc.submitted_comments), 0)
+            self.assertEqual(strunc["submitted"], 0)
+            self.assertGreaterEqual(strunc["errors"], 1)
+            self.assertFalse(rtrunc.last_run_complete)
+
+            # 4) bot-testing-area recovery priority: new binary question on page 1 MUST NOT strand Q1 (`forecast_posted`) or create a 5th forecast!
+            led_prio = Path(tmpdir) / "smoke_prio.sqlite3"
+            eco_prio = _MockEcosystem(
+                credits_sequence=[90.0],
+                posts_pages=[base_posts],
+                comment_status_sequence=[503, 201, 201, 201, 201],
+            )
+            rp_run1 = self._build_runner(
+                eco_prio, led_prio, mode="bot-testing-area", tournament="32977", max_questions=4, stream=io.StringIO()
+            )
+            sp_run1 = rp_run1.run()
+            self.assertEqual(len(eco_prio.submitted_forecasts), 4)
+            self.assertEqual(sp_run1["submitted"], 3)
+            self.assertEqual(sp_run1["errors"], 1)
+            self.assertEqual(
+                ForecastLedger(led_prio, hmac_key="unit-test-hmac-secret").get_status(90101, mode="bot-testing-area"),
+                "forecast_posted",
+            )
+
+            # Construct Run 2 page 1 with a BRAND NEW open binary question prepended BEFORE Q1!
+            new_bin_post = json.loads(json.dumps(base_posts["results"][0]))
+            new_bin_post["id"] = 91099
+            new_bin_post["question"]["id"] = 90199
+            new_bin_post["question"]["post_id"] = 91099
+            new_bin_post["question"]["my_forecasts"] = {"latest": None, "history": []}
+
+            pop_all = json.loads(json.dumps(base_posts["results"]))
+            for p in pop_all:
+                fc_s = dict(eco_prio._latest_forecast_by_post[p["id"]])
+                p["question"]["my_forecasts"] = {"latest": fc_s, "history": [fc_s]}
+            eco_prio.posts_pages = [{"next": None, "results": [new_bin_post] + pop_all}]
+            eco_prio.get_posts_calls = 0
+
+            rp_run2 = self._build_runner(
+                eco_prio, led_prio, mode="bot-testing-area", tournament="32977", max_questions=4, stream=io.StringIO()
+            )
+            sp_run2 = rp_run2.run()
+            # CRITICAL: Still ONLY 4 total forecasts (no 5th forecast on 90199!), and Q1 recovered to `submitted`!
+            self.assertEqual(len(eco_prio.submitted_forecasts), 4)
+            self.assertNotIn(90199, {p[0]["question"] for p in eco_prio.submitted_forecasts})
+            self.assertEqual(sp_run2["submitted"], 1)
+            self.assertEqual(sp_run2["errors"], 0)
+            self.assertEqual(
+                ForecastLedger(led_prio, hmac_key="unit-test-hmac-secret").get_status(90101, mode="bot-testing-area"),
+                "submitted",
+            )
+
+    def test_l1_mid_inference_final_page_and_post_forecast_deadline_enforcement(self) -> None:
+        """L1 regressions: clock overshoot mid-inference, on final empty page, or after forecast 201 sets last_run_complete=False & exit 1."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            single_bin = {"next": None, "results": [_sample_4_type_api_posts()["results"][0]]}
+
+            # 1) Clock jumps 0 -> 100s (timeout=30s) DURING committee inference on last/only item -> 0 forecasts, 0 comments, exit 1!
+            clock_state = {"t": 0.0}
+
+            def _jump_on_chat(method: str, url: str) -> None:
+                if "openrouter.ai/api/v1/chat/completions" in url and method == "POST":
+                    clock_state["t"] = 100.0
+
+            eco_inf = _MockEcosystem(
+                credits_sequence=[80.0],
+                posts_pages=[single_bin],
+                on_transport_event=_jump_on_chat,
+            )
+            with mock.patch("futureeval.bot_runner.time.monotonic", side_effect=lambda: clock_state["t"]):
+                r_inf = self._build_runner(
+                    eco_inf,
+                    Path(tmpdir) / "l1_inf.sqlite3",
+                    run_timeout_seconds=30.0,
+                    stream=io.StringIO(),
+                )
+                s_inf = r_inf.run()
+            self.assertEqual(len(eco_inf.submitted_forecasts), 0)
+            self.assertEqual(len(eco_inf.submitted_comments), 0)
+            self.assertEqual(s_inf["submitted"], 0)
+            self.assertFalse(r_inf.last_run_complete)
+
+            # Verify CLI main() exits 1 on mid-inference overshoot
+            clock_cli = {"t": 0.0}
+
+            def _jump_cli_empty(method: str, url: str) -> None:
+                if "metaculus.com/api/posts/?" in url and method == "GET":
+                    clock_cli["t"] = 100.0
+
+            # 2) Clock jumps 0 -> 100s DURING receipt of the last empty page -> last_fetch_timed_out=True, last_run_complete=False, CLI exit 1!
+            eco_empty = _MockEcosystem(
+                credits_sequence=[80.0],
+                posts_pages=[{"next": None, "results": []}],
+                on_transport_event=_jump_cli_empty,
+            )
+            with mock.patch("futureeval.bot_runner.time.monotonic", side_effect=lambda: clock_cli["t"]):
+                r_empty = self._build_runner(
+                    eco_empty,
+                    Path(tmpdir) / "l1_empty.sqlite3",
+                    run_timeout_seconds=30.0,
+                    stream=io.StringIO(),
+                )
+                s_empty = r_empty.run()
+            self.assertTrue(r_empty.metaculus.last_fetch_timed_out)
+            self.assertFalse(r_empty.last_run_complete)
+            self.assertEqual(s_empty["errors"], 0)
+
+            # Verify CLI main() returns exit code 1 for the same final-empty-page clock overshoot
+            clock_cli["t"] = 0.0
+            eco_empty_cli = _MockEcosystem(
+                credits_sequence=[80.0],
+                posts_pages=[{"next": None, "results": []}],
+                on_transport_event=_jump_cli_empty,
+            )
+            buf_cli = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"METACULUS_TOKEN": "tok", "OPENROUTER_API_KEY": "key", "LEDGER_HMAC_KEY": "hmac"},
+                    clear=False,
+                ),
+                mock.patch("futureeval.bot_runner.time.monotonic", side_effect=lambda: clock_cli["t"]),
+                mock.patch("futureeval.bot_runner.urllib_transport", side_effect=eco_empty_cli.transport),
+                mock.patch("futureeval.llm_committee.urllib_transport", side_effect=eco_empty_cli.transport),
+                mock.patch("sys.stdout", buf_cli),
+            ):
+                rc_empty = bot_main(
+                    [
+                        "--mode",
+                        "live-tournament",
+                        "--tournament",
+                        "minibench-sim",
+                        "--ledger-path",
+                        str(Path(tmpdir) / "l1_empty_cli.sqlite3"),
+                        "--timeout-seconds",
+                        "30",
+                        "--disable-markets",
+                    ]
+                )
+            self.assertEqual(rc_empty, 1)
+
+            # 3) Clock jumps 0 -> 100s right AFTER forecast POST 201 (before comment POST) -> preserves `forecast_posted` recovery state & exit 1!
+            clock_fc = {"t": 0.0}
+
+            def _jump_on_forecast(method: str, url: str) -> None:
+                if "metaculus.com/api/questions/forecast/" in url and method == "POST":
+                    clock_fc["t"] = 100.0
+
+            led_fc = Path(tmpdir) / "l1_fc_pres.sqlite3"
+            eco_fc = _MockEcosystem(
+                credits_sequence=[80.0],
+                posts_pages=[single_bin],
+                on_transport_event=_jump_on_forecast,
+            )
+            with mock.patch("futureeval.bot_runner.time.monotonic", side_effect=lambda: clock_fc["t"]):
+                r_fc = self._build_runner(
+                    eco_fc, led_fc, run_timeout_seconds=30.0, stream=io.StringIO()
+                )
+                s_fc = r_fc.run()
+            self.assertEqual(len(eco_fc.submitted_forecasts), 1)
+            self.assertEqual(len(eco_fc.submitted_comments), 0)
+            self.assertEqual(s_fc["submitted"], 0)
+            self.assertFalse(r_fc.last_run_complete)
+            self.assertEqual(
+                ForecastLedger(led_fc, hmac_key="unit-test-hmac-secret").get_status(90101, mode="live-tournament"),
+                "forecast_posted",
+            )
+
+            # Next run with normal clock cleanly recovers ONLY the missing comment with 0 extra forecast POSTs!
+            eco_fc.on_transport_event = None
+            eco_fc.get_posts_calls = 0
+            r_fc_rec = self._build_runner(eco_fc, led_fc, run_timeout_seconds=600.0, stream=io.StringIO())
+            s_fc_rec = r_fc_rec.run()
+            self.assertEqual(len(eco_fc.submitted_forecasts), 1)
+            self.assertEqual(len(eco_fc.submitted_comments), 1)
+            self.assertEqual(s_fc_rec["submitted"], 1)
+            self.assertEqual(s_fc_rec["errors"], 0)
+            self.assertTrue(r_fc_rec.last_run_complete)
+            self.assertEqual(
+                ForecastLedger(led_fc, hmac_key="unit-test-hmac-secret").get_status(90101, mode="live-tournament"),
+                "submitted",
+            )
 
 
 if __name__ == "__main__":

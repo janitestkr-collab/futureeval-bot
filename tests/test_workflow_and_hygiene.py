@@ -35,14 +35,38 @@ class TestWorkflowAndPublicHygiene(unittest.TestCase):
         assert dry_match is not None
         self.assertNotIn("secrets.", dry_match.group(1))
 
-        # H1: BOTH smoke_test AND live_forecast MUST require refs/heads/main
+        # H1: BOTH smoke_test AND live_forecast MUST require refs/heads/main (expression + exact case-sensitive shell gate)
         smoke_match = re.search(r"^\s{2}smoke_test:\n(.*?)(?=^\s{2}[a-z_]+:|\Z)", text, flags=re.MULTILINE | re.DOTALL)
         live_match = re.search(r"^\s{2}live_forecast:\n(.*?)(?=^\s{2}[a-z_]+:|\Z)", text, flags=re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(smoke_match)
         self.assertIsNotNone(live_match)
         assert smoke_match is not None and live_match is not None
-        self.assertIn("github.ref == 'refs/heads/main'", smoke_match.group(1))
-        self.assertIn("github.ref == 'refs/heads/main'", live_match.group(1))
+        for job_name, job_body in (("smoke_test", smoke_match.group(1)), ("live_forecast", live_match.group(1))):
+            self.assertIn("github.ref == 'refs/heads/main'", job_body)
+            ref_gate_str = '[ "$GITHUB_REF" = "refs/heads/main" ]'
+            self.assertIn(ref_gate_str, job_body, f"{job_name} missing exact case-sensitive GITHUB_REF gate")
+
+            # Exact GITHUB_REF gate MUST appear BEFORE checkout, cache restore, and ANY secret exposure
+            gate_idx = job_body.index(ref_gate_str)
+            checkout_idx = job_body.index("actions/checkout@")
+            cache_restore_idx = job_body.index("actions/cache/restore@")
+            first_secret_idx = job_body.index("secrets.")
+            self.assertLess(gate_idx, checkout_idx, f"{job_name}: GITHUB_REF gate must precede checkout")
+            self.assertLess(gate_idx, cache_restore_idx, f"{job_name}: GITHUB_REF gate must precede cache restore")
+            self.assertLess(gate_idx, first_secret_idx, f"{job_name}: GITHUB_REF gate must precede secrets")
+
+            # Bot secrets MUST be scoped strictly to the single bot execution step
+            steps_chunks = re.split(r"(?=^\s{6}-\s+name:)", job_body, flags=re.MULTILINE)
+            secret_steps = [chunk for chunk in steps_chunks if "secrets." in chunk]
+            self.assertEqual(
+                len(secret_steps),
+                1,
+                f"{job_name}: expected secrets in exactly 1 bot execution step, found {len(secret_steps)}",
+            )
+            self.assertIn("scripts/run_bot.py", secret_steps[0])
+
+            # Cache save MUST NOT execute if ref_gate failed
+            self.assertIn("steps.ref_gate.outcome == 'success'", job_body)
 
         # H1: live_forecast MUST pin target to vars.TARGET_TOURNAMENT and exclude 32977 / bot-testing-area
         self.assertIn("inputs.tournament_id == vars.TARGET_TOURNAMENT", live_match.group(1))
