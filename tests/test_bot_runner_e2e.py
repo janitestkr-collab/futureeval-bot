@@ -287,7 +287,12 @@ class _MockEcosystem:
             if st != 201:
                 return st, b'{"detail":"upstream unavailable"}', {"content-type": "application/json"}
             if self.custom_comment_response is not None:
-                return 201, json.dumps(self.custom_comment_response).encode("utf-8"), {"content-type": "application/json"}
+                resp_val = (
+                    self.custom_comment_response(int(payload["on_post"]), self.submitted_forecasts[-1][0])
+                    if callable(self.custom_comment_response)
+                    else self.custom_comment_response
+                )
+                return 201, json.dumps(resp_val).encode("utf-8"), {"content-type": "application/json"}
             on_post = int(payload["on_post"])
             fc_ser = self._latest_forecast_by_post.get(on_post)
             if fc_ser is None:
@@ -1331,6 +1336,152 @@ class TestBotRunnerE2E(unittest.TestCase):
                 ForecastLedger(led_fc, hmac_key="unit-test-hmac-secret").get_status(90101, mode="live-tournament"),
                 "submitted",
             )
+
+    def test_h2_mc_options_permutation_alignment_and_ambiguous_existing_attachment(self) -> None:
+        """H2 regression: align MC probability lists by `options` label and halt on ambiguous existing attachment."""
+        mc_only_post = json.loads(json.dumps(_sample_4_type_api_posts()["results"][1]))
+        mc_page = {"results": [mc_only_post], "next": None}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) Options & probabilities BOTH reversed -> same meaning -> ACCEPTED (1+1)
+            orig_opts = list(mc_only_post["question"]["options"])
+            rev_opts = list(reversed(orig_opts))
+
+            def _mc_both_reversed(post_id: int, fc_entry: dict) -> dict:
+                cat_map = fc_entry["probability_yes_per_category"]
+                return {
+                    "id": 99101,
+                    "on_post": post_id,
+                    "is_private": True,
+                    "author_id": 4242,
+                    "included_forecast": {
+                        "start_time": "2026-12-13T12:00:00Z",
+                        "question_type": "multiple_choice",
+                        "options": rev_opts,
+                        "probability_yes_per_category": [float(cat_map[o]) for o in rev_opts],
+                    },
+                }
+
+            led_ok = Path(tmpdir) / "mc_perm_ok.sqlite3"
+            eco_ok = _MockEcosystem(
+                credits_sequence=[80.0],
+                posts_pages=[mc_page],
+                custom_comment_response=_mc_both_reversed,
+            )
+            r_ok = self._build_runner(eco_ok, led_ok, stream=io.StringIO())
+            s_ok = r_ok.run()
+            self.assertEqual(len(eco_ok.submitted_forecasts), 1)
+            self.assertEqual(len(eco_ok.submitted_comments), 1)
+            self.assertEqual(s_ok["submitted"], 1)
+            self.assertEqual(s_ok["errors"], 0)
+            self.assertTrue(r_ok.last_run_complete)
+
+            # 2) ONLY options reversed (["C","B","A"] with un-reordered [0.55,0.275,0.175]) -> different meaning -> REJECTED!
+            #    AND on re-run when that existing private comment appears in GET /api/comments/, halt with 0 duplicate comment POSTs!
+            stored_bad_comments: list[dict] = []
+
+            def _mc_only_options_reversed(post_id: int, fc_entry: dict) -> dict:
+                cat_map = fc_entry["probability_yes_per_category"]
+                orig_probs = [float(cat_map[o]) for o in orig_opts]
+                cm = {
+                    "id": 99102,
+                    "on_post": post_id,
+                    "is_private": True,
+                    "author_id": 4242,
+                    "included_forecast": {
+                        "start_time": "2026-12-13T12:00:00Z",
+                        "question_type": "multiple_choice",
+                        "options": rev_opts,
+                        "probability_yes_per_category": orig_probs,
+                    },
+                }
+                stored_bad_comments.append(cm)
+                return cm
+
+            led_bad = Path(tmpdir) / "mc_perm_bad.sqlite3"
+            eco_bad = _MockEcosystem(
+                credits_sequence=[80.0],
+                posts_pages=[mc_page],
+                custom_comment_response=_mc_only_options_reversed,
+            )
+            r_bad1 = self._build_runner(eco_bad, led_bad, stream=io.StringIO())
+            s_bad1 = r_bad1.run()
+            self.assertEqual(len(eco_bad.submitted_forecasts), 1)
+            self.assertEqual(len(eco_bad.submitted_comments), 1)
+            self.assertEqual(s_bad1["submitted"], 0)
+            self.assertEqual(s_bad1["errors"], 1)
+            self.assertEqual(
+                ForecastLedger(led_bad, hmac_key="unit-test-hmac-secret").get_status(90102, mode="live-tournament"),
+                "forecast_posted",
+            )
+
+            # Re-run with the ambiguous existing attachment present -> MUST halt with 0 duplicate comment POSTs!
+            eco_bad.get_posts_calls = 0
+            eco_bad.comments_pages_by_post = {91002: [{"results": list(stored_bad_comments), "next": None}]}
+            r_bad2 = self._build_runner(eco_bad, led_bad, stream=io.StringIO())
+            s_bad2 = r_bad2.run()
+            self.assertEqual(len(eco_bad.submitted_forecasts), 1)
+            self.assertEqual(len(eco_bad.submitted_comments), 1)  # ZERO duplicate comment POSTs!
+            self.assertEqual(s_bad2["submitted"], 0)
+            self.assertEqual(s_bad2["errors"], 1)
+            self.assertFalse(r_bad2.last_run_complete)
+
+    def test_c1_two_question_recovery_halts_all_remaining_writes_on_404_or_20page_truncation(self) -> None:
+        """C1 regression: 404 or >20-page comment truncation on Q1 MUST halt all remaining writes (Q2 = 0 POSTs)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for scenario in ("404", "20pages"):
+                led = Path(tmpdir) / f"c1_halt_{scenario}.sqlite3"
+                # Seed 2 questions with forecast 201 + comment 503 -> both `forecast_posted`
+                two_posts = {
+                    "results": json.loads(
+                        json.dumps(
+                            _sample_4_type_api_posts(
+                                tournament_slug="bot-testing-area", tournament_id=32977
+                            )["results"][:2]
+                        )
+                    ),
+                    "next": None,
+                }
+                eco = _MockEcosystem(
+                    credits_sequence=[80.0],
+                    posts_pages=[two_posts],
+                    comment_status_sequence=[503, 503],
+                )
+                r1 = self._build_runner(
+                    eco, led, mode="bot-testing-area", tournament="32977", stream=io.StringIO()
+                )
+                r1.run()
+                self.assertEqual(len(eco.submitted_forecasts), 2)
+                self.assertEqual(len(eco.submitted_comments), 2)
+
+                # Now re-run with comment POST restored (201), but Q1 (post 91001) GET /api/comments/ ambiguous!
+                eco.comment_status_sequence = []
+                eco.get_posts_calls = 0
+                if scenario == "404":
+                    eco.comments_get_status_by_post = {91001: 404, 91002: 200}
+                    eco.comments_pages_by_post = {91002: [{"results": [], "next": None}]}
+                else:
+                    eco.comments_get_status_by_post = {91001: 200, 91002: 200}
+                    eco.comments_pages_by_post = {
+                        91001: [
+                            {
+                                "results": [],
+                                "next": f"https://www.metaculus.com/api/comments/?post=91001&is_private=true&page={i + 2}",
+                            }
+                            for i in range(25)
+                        ],
+                        91002: [{"results": [], "next": None}],
+                    }
+
+                r2 = self._build_runner(
+                    eco, led, mode="bot-testing-area", tournament="32977", stream=io.StringIO()
+                )
+                s2 = r2.run()
+                self.assertEqual(len(eco.submitted_forecasts), 2, f"{scenario}: 0 new forecast POSTs")
+                self.assertEqual(len(eco.submitted_comments), 2, f"{scenario}: 0 comment POSTs on Q1 OR Q2")
+                self.assertEqual(s2["submitted"], 0)
+                self.assertEqual(s2["errors"], 1)
+                self.assertFalse(r2.last_run_complete)
 
 
 if __name__ == "__main__":

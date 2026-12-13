@@ -98,6 +98,10 @@ class _RunDeadlineExceeded(Exception):
     """Internal control-flow signal when the soft wall-clock run deadline is reached."""
 
 
+class _RecoveryLookupAmbiguous(RuntimeError):
+    """Internal control-flow signal to halt remaining writes when crash-recovery verification is ambiguous."""
+
+
 def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
@@ -202,6 +206,23 @@ def _extract_canonical_forecast_vector(
         if k < 2:
             return None
 
+        raw_opts = forecast_obj.get("options")
+        if raw_opts is not None:
+            if (
+                not isinstance(raw_opts, list)
+                or len(raw_opts) != k
+                or not all(isinstance(o, str) for o in raw_opts)
+                or len(set(raw_opts)) != k
+                or set(raw_opts) != set(opts)
+            ):
+                return None
+
+        def _align_mc_list(vals: list[float]) -> list[float]:
+            if raw_opts is None:
+                return vals
+            by_opt = dict(zip(raw_opts, vals))
+            return [by_opt[opt] for opt in opts]
+
         vec_mc: list[float] | None = None
         if raw_mc is not None:
             if isinstance(raw_mc, dict):
@@ -225,7 +246,7 @@ def _extract_canonical_forecast_vector(
                 vals = [float(x) for x in raw_mc]
                 if any(not (0.0 <= fv <= 1.0) for fv in vals) or abs(sum(vals) - 1.0) > 1e-2:
                     return None
-                vec_mc = vals
+                vec_mc = _align_mc_list(vals)
             else:
                 return None
 
@@ -238,7 +259,7 @@ def _extract_canonical_forecast_vector(
             vals = [float(x) for x in raw_fv]
             if any(not (0.0 <= fv <= 1.0) for fv in vals) or abs(sum(vals) - 1.0) > 1e-2:
                 return None
-            vec_fv = vals
+            vec_fv = _align_mc_list(vals)
 
         if vec_mc is not None and vec_fv is not None:
             if max(abs(a - b) for a, b in zip(vec_mc, vec_fv)) > tol:
@@ -1280,6 +1301,73 @@ class MetaculusBotClient:
 
         return True
 
+    @staticmethod
+    def _is_ambiguous_existing_attachment(
+        comment: Any,
+        question: QuestionSpec,
+        expected_forecast: dict[str, Any] | None = None,
+    ) -> bool:
+        """Detect an existing private comment on the same post/type with a non-empty `included_forecast`
+        whose equivalence cannot be confirmed cleanly (caller must halt rather than send a duplicate comment)."""
+        if not isinstance(comment, dict):
+            return False
+        if comment.get("is_private") is not True:
+            return False
+        resp_on_post = comment.get("on_post")
+        if resp_on_post is None or isinstance(resp_on_post, bool):
+            return False
+        try:
+            if int(resp_on_post) != int(question.post_id):
+                return False
+        except (TypeError, ValueError):
+            return False
+
+        inc = comment.get("included_forecast")
+        if not isinstance(inc, dict) or not inc:
+            return False
+
+        # If attachment explicitly identifies a different question/post/type/author, it is cleanly distinct.
+        if "question_id" in inc and inc.get("question_id") is not None:
+            if isinstance(inc.get("question_id"), bool):
+                return True
+            try:
+                if int(inc["question_id"]) != int(question.question_id):
+                    return False
+            except (TypeError, ValueError):
+                return True
+        if "question" in inc and inc.get("question") is not None:
+            qf = inc.get("question")
+            iq = qf.get("id") if isinstance(qf, dict) else qf
+            if iq is None or isinstance(iq, bool):
+                return True
+            try:
+                if int(iq) != int(question.question_id):
+                    return False
+            except (TypeError, ValueError):
+                return True
+        if inc.get("post_id") is not None:
+            if isinstance(inc.get("post_id"), bool):
+                return True
+            try:
+                if int(inc["post_id"]) != int(question.post_id):
+                    return False
+            except (TypeError, ValueError):
+                return True
+        if inc.get("question_type") is not None:
+            if str(inc.get("question_type")).strip().lower() != question.question_type:
+                return False
+        try:
+            c_auth = _extract_author_id(comment)
+            i_auth = _extract_author_id(inc)
+            e_auth = _extract_author_id(expected_forecast) if expected_forecast is not None else None
+            if e_auth is not None and c_auth is not None and c_auth != e_auth:
+                return False
+            if e_auth is not None and i_auth is not None and i_auth != e_auth:
+                return False
+        except (TypeError, ValueError):
+            return True
+        return True
+
     def check_server_has_private_comment(
         self,
         question: QuestionSpec,
@@ -1292,14 +1380,16 @@ class MetaculusBotClient:
 
         Returns:
           True  -> verified matching private comment exists on server
-          False -> ALL pages cleanly exhausted with HTTP 200 and no matching private comment
+          False -> ALL pages cleanly exhausted with HTTP 200 and no matching/ambiguous private comment
           None  -> UNKNOWN/ambiguous (HTTP 404/error, truncation at `max_pages` with remaining `next`,
-                   cross-origin/cyclic `next`, malformed payload, or deadline reached) — caller MUST halt.
+                   cross-origin/cyclic `next`, malformed payload, unverified existing attachment on the
+                   same post/type, or deadline reached) — caller MUST halt remaining writes.
         """
         qs = urllib.parse.urlencode({"post": int(question.post_id), "is_private": "true"})
         current_url: str | None = f"{self.base_url}/comments/?{qs}"
         parsed_base = urllib.parse.urlparse(self.base_url)
         visited_urls: set[str] = set()
+        saw_ambiguous_attachment = False
 
         try:
             for _page in range(max(int(max_pages), 1)):
@@ -1333,9 +1423,13 @@ class MetaculusBotClient:
                         comment, question, expected_forecast=expected_forecast
                     ):
                         return True
+                    if self._is_ambiguous_existing_attachment(
+                        comment, question, expected_forecast=expected_forecast
+                    ):
+                        saw_ambiguous_attachment = True
 
                 if not next_url:
-                    return False
+                    return None if saw_ambiguous_attachment else False
                 if not isinstance(next_url, str) or not next_url.strip():
                     return None
 
@@ -1794,10 +1888,10 @@ class AutonomousBotRunner:
         elif fc_state == "unavailable" and envelope_latest_forecast is not None:
             expected_fc = envelope_latest_forecast
         else:
-            raise RuntimeError("Could not verify authenticated server forecast during crash recovery")
+            raise _RecoveryLookupAmbiguous("Could not verify authenticated server forecast during crash recovery")
 
         if _extract_canonical_forecast_vector(q, expected_fc) is None:
-            raise RuntimeError("Authenticated server forecast failed type/value validation during recovery")
+            raise _RecoveryLookupAmbiguous("Authenticated server forecast failed type/value validation during recovery")
 
         if deadline is not None and time.monotonic() >= deadline:
             raise _RunDeadlineExceeded()
@@ -1819,7 +1913,7 @@ class AutonomousBotRunner:
         if deadline is not None and time.monotonic() >= deadline:
             raise _RunDeadlineExceeded()
         if has_comment is None:
-            raise RuntimeError("Could not verify existing server private comments during crash recovery")
+            raise _RecoveryLookupAmbiguous("Could not verify existing server private comments during crash recovery")
 
         recovery_payload = build_private_comment_payload(
             q,
@@ -1951,6 +2045,11 @@ class AutonomousBotRunner:
                     if self.mode == "bot-testing-area":
                         self.smoke_types_completed.add(q.question_type)
                 except _RunDeadlineExceeded:
+                    self.last_run_complete = False
+                    break
+                except _RecoveryLookupAmbiguous:
+                    # C1: Halt ALL remaining writes in this run when comment/forecast lookup is ambiguous
+                    self.firewall.record_error()
                     self.last_run_complete = False
                     break
                 except Exception:
