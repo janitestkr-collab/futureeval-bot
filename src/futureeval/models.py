@@ -100,6 +100,7 @@ class QuestionSpec:
     unit: str = ""
     actual_close_time: str | None = None
     actual_resolve_time: str | None = None
+    open_time: str | None = None
 
     def __post_init__(self) -> None:
         if self.question_type not in ALL_QUESTION_TYPES:
@@ -127,6 +128,7 @@ class QuestionSpec:
             unit=str(rec.get("unit") or ""),
             actual_close_time=rec.get("actual_close_time"),
             actual_resolve_time=rec.get("actual_resolve_time"),
+            open_time=rec.get("open_time"),
         )
 
 
@@ -164,6 +166,7 @@ class MarketQuote:
     volume: float | None = None
     url: str = ""
     raw_outcomes: tuple[str, ...] = ()
+    observed_at: str | None = None
 
 
 @dataclass(frozen=True)

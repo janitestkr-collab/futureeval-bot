@@ -59,10 +59,12 @@ jobs:
   # Job 2: Unscored Bot Testing Area (#32977) smoke test — strictly gated on exact refs/heads/main + ENABLE_SMOKE_BOT == 'true'
   # Configure the GitHub `smoke-testing` environment deployment branch rule to allow only exact `main`.
   smoke_test:
-    runs-on: ubuntu-latest
+    # Dedicated persistent runner in a private mirror. No state transfer between hosts.
+    runs-on: [self-hosted, linux, futureeval-private]
     timeout-minutes: 15
     environment: smoke-testing
     if: >-
+      github.event.repository.private == true &&
       github.ref == 'refs/heads/main' &&
       github.event_name == 'workflow_dispatch' &&
       inputs.mode == 'bot-testing-area' &&
@@ -95,16 +97,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Restore keyed HMAC-SHA256 smoke idempotency ledger (best-effort cache)
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: state/
-          key: futureeval-smoke-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            futureeval-smoke-ledger-${{ github.ref_name }}-
-
+      # The pre-provisioned ledger stays outside the checkout on this host.
       - name: Execute #32977 4-Type Smoke Test (Blind Telemetry Only)
+        if: steps.ref_gate.outcome == 'success'
         env:
+          LEDGER_PATH: ${{ vars.SMOKE_LEDGER_PATH }}
           PYTHONDONTWRITEBYTECODE: "1"
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -117,29 +114,23 @@ jobs:
             echo '{"error_code":"ERR_MISSING_SECRETS"}'
             exit 1
           fi
-          mkdir -p state
+          test -n "$LEDGER_HMAC_KEY" && test -f "$LEDGER_PATH" || exit 1
           python -I -B -X utf8 scripts/run_bot.py \
             --mode "bot-testing-area" \
             --tournament "$BOT_TOURNAMENT" \
-            --ledger-path "state/smoke_ledger.sqlite3" \
+            --ledger-path "$LEDGER_PATH" \
             --min-credits "$MIN_CREDITS_USD" \
             --max-questions 4 \
             --timeout-seconds 600
 
-      - name: Persist keyed HMAC-SHA256 smoke ledger even on partial failure
-        if: always() && steps.ref_gate.outcome == 'success'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: state/
-          key: futureeval-smoke-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-
   # Job 3: Autonomous Live Tournament — strictly gated on exact refs/heads/main + ENABLE_LIVE_BOT == 'true' + TARGET_TOURNAMENT match
   # Configure the GitHub `live-tournament` environment deployment branch rule to allow only exact `main`.
   live_forecast:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, futureeval-private]
     timeout-minutes: 15
     environment: live-tournament
     if: >-
+      github.event.repository.private == true &&
       github.ref == 'refs/heads/main' &&
       vars.ENABLE_LIVE_BOT == 'true' &&
       vars.TARGET_TOURNAMENT != '' &&
@@ -186,16 +177,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Restore keyed HMAC-SHA256 idempotency ledger (best-effort cache)
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: state/
-          key: futureeval-live-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            futureeval-live-ledger-${{ github.ref_name }}-
-
+      # The runner must own the existing database, WAL and lock directory.
       - name: Execute Zero-HITL Live Tournament Cycle (Blind Telemetry Only)
+        if: steps.ref_gate.outcome == 'success'
         env:
+          LEDGER_PATH: ${{ vars.LIVE_LEDGER_PATH }}
           PYTHONDONTWRITEBYTECODE: "1"
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -208,18 +194,11 @@ jobs:
             echo '{"error_code":"ERR_MISSING_SECRETS"}'
             exit 1
           fi
-          mkdir -p state
+          test -n "$LEDGER_HMAC_KEY" && test -f "$LEDGER_PATH" || exit 1
           python -I -B -X utf8 scripts/run_bot.py \
             --mode "live-tournament" \
             --tournament "$BOT_TOURNAMENT" \
-            --ledger-path "state/forecast_ledger.sqlite3" \
+            --ledger-path "$LEDGER_PATH" \
             --min-credits "$MIN_CREDITS_USD" \
             --max-questions 10 \
             --timeout-seconds 600
-
-      - name: Persist keyed HMAC-SHA256 live ledger even on partial failure
-        if: always() && steps.ref_gate.outcome == 'success'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: state/
-          key: futureeval-live-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}

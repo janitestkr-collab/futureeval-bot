@@ -84,8 +84,8 @@ class TestPlattCalibration(unittest.TestCase):
         self.assertGreaterEqual(walk[-1]["train_n"], 20)
         self.assertTrue(walk[-1]["used_platt"])
 
-    def test_m4_utc_timezone_offset_cutoff_and_missing_freeze_rejected(self) -> None:
-        # M4 regression: 2026-03-02T00:10:00+09:00 == 2026-03-01T15:10:00Z MUST NOT train on 2026-03-01T23:30:00Z!
+    def test_utc_timezone_offset_cutoff_and_missing_freeze_rejected(self) -> None:
+        # 2026-03-02T00:10:00+09:00 == 2026-03-01T15:10:00Z MUST NOT train on 2026-03-01T23:30:00Z!
         tz_records = [
             {
                 "id": "future_res",
@@ -132,7 +132,7 @@ class TestPlattCalibration(unittest.TestCase):
                 ]
             )
 
-        # M4 regression: inverted record (March 5 freeze, Feb 28 resolution) MUST be rejected at input boundary
+        # inverted record (March 5 freeze, Feb 28 resolution) MUST be rejected at input boundary
         with self.assertRaises(ValueError):
             chronological_platt_walkforward(
                 [

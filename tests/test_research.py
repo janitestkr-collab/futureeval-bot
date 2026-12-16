@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+from datetime import datetime, timezone
 import io
 import json
 import socket
@@ -51,7 +52,7 @@ class TestResearchModule(unittest.TestCase):
                 return 200, json.dumps(payload).encode("utf-8"), {"content-type": "application/json"}
             return 404, b"{}", {}
 
-        # L2: allow_archive bypass MUST NOT exist
+        # allow_archive bypass MUST NOT exist
         sig = inspect.signature(AskNewsClient.search_news_48h)
         self.assertNotIn("allow_archive", sig.parameters)
 
@@ -73,14 +74,14 @@ class TestResearchModule(unittest.TestCase):
         self.assertEqual(deep, "DeepNews synthesized evidence.")
         self.assertEqual(calls[1][0], "POST")
 
-        # L2: Cumulative session call budget enforced
+        # Cumulative session call budget enforced
         with self.assertRaises(RuntimeError):
             client.search_news_48h("Third call blocked", hours_back=24)
 
         unconf = AskNewsClient(api_key="", transport=mock_transport)
         self.assertFalse(unconf.is_configured)
 
-    def test_c3_m1_m3_ssrf_cgnat_dns_fail_closed_robots_503_redirects_and_streaming(self) -> None:
+    def test_ssrf_cgnat_dns_fail_closed_robots_503_redirects_and_streaming(self) -> None:
         title, text, truncated = html_to_clean_text(
             "<html><head><title>Official Release</title><style>body{color:red}</style></head>"
             "<body><nav>Menu</nav><script>alert(1)</script><article><h1>CPI Report</h1>"
@@ -94,7 +95,7 @@ class TestResearchModule(unittest.TestCase):
         self.assertNotIn("Footer", text)
         self.assertFalse(truncated)
 
-        # M1: HttpStatusError MUST strip raw URLs and response bodies
+        # HttpStatusError MUST strip raw URLs and response bodies
         err = HttpStatusError(503, "https://api.asknews.app/v1/news/search?query=SECRET_QUERY", "SECRET_BODY")
         self.assertEqual(err.status_code, 503)
         self.assertEqual(err.url, "")
@@ -102,11 +103,11 @@ class TestResearchModule(unittest.TestCase):
         self.assertNotIn("SECRET_QUERY", str(err))
         self.assertNotIn("SECRET_BODY", str(err))
 
-        # C3: _NoRedirectHandler MUST block 302 redirects (never forward Authorization)
+        # _NoRedirectHandler MUST block 302 redirects (never forward Authorization)
         handler = _NoRedirectHandler()
         self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/steal"))
 
-        # M3: Streaming byte cap and per-chunk wall-clock timeout (including post-read clock re-check + settimeout)
+        # Streaming byte cap and per-chunk wall-clock timeout (including post-read clock re-check + settimeout)
         stream = io.BytesIO(b"X" * 5000)
         capped = _read_bounded_stream(stream, max_bytes=1024, deadline=time.monotonic() + 5.0)
         self.assertEqual(len(capped), 1025)
@@ -162,7 +163,7 @@ class TestResearchModule(unittest.TestCase):
             resolve_dns_check=False,
         )
 
-        # C3: SSRF guards including RFC 6598 (100.64.0.0/10) and IPv4-mapped IPv6
+        # SSRF guards including RFC 6598 (100.64.0.0/10) and IPv4-mapped IPv6
         for bad_url in (
             "file:///etc/passwd",
             "http://127.0.0.1/admin",
@@ -179,19 +180,19 @@ class TestResearchModule(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Should block {bad_url}"):
                 extractor.fetch_and_extract(bad_url)
 
-        # C3: DNS resolution failure MUST fail closed (never pass silently)
+        # DNS resolution failure MUST fail closed (never pass silently)
         dns_extractor = PrimarySourceExtractor(transport=mock_transport, resolve_dns_check=True)
         with mock.patch("futureeval.research.socket.getaddrinfo", side_effect=socket.gaierror("NXDOMAIN")):
             with self.assertRaises(ValueError):
                 dns_extractor.validate_url("https://unresolvable.example/article")
 
-        # C3: DNS resolving to RFC 6598 CGNAT IP MUST be blocked
+        # DNS resolving to RFC 6598 CGNAT IP MUST be blocked
         cgnat_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.1.5", 443))]
         with mock.patch("futureeval.research.socket.getaddrinfo", return_value=cgnat_info):
             with self.assertRaises(ValueError):
                 dns_extractor.validate_url("https://cgnat-host.example/article")
 
-        # M3: robots.txt HTTP 503 and 302 MUST fail closed (never fetch body)
+        # robots.txt HTTP 503 and 302 MUST fail closed (never fetch body)
         with self.assertRaises(PermissionError):
             extractor.fetch_and_extract("https://robots503.example/article")
         with self.assertRaises(PermissionError):
@@ -207,7 +208,7 @@ class TestResearchModule(unittest.TestCase):
         self.assertTrue(doc.truncated)
         self.assertLessEqual(len(doc.text), 500)
 
-    def test_c3_url_fetch_disabled_by_default_and_anti_blind_cp_guard(self) -> None:
+    def test_url_fetch_disabled_by_default_and_anti_blind_cp_guard(self) -> None:
         event_order: list[str] = []
         url_fetch_attempted: list[str] = []
 
@@ -244,12 +245,14 @@ class TestResearchModule(unittest.TestCase):
             post_id=60001,
             question_type="binary",
             title="Will Bitcoin close above $100,000 on December 31, 2026?",
+            open_time="2026-12-12T12:00:00Z",
             actual_close_time="2026-12-31T23:59:00Z",
         )
         aligned_market = MarketQuote(
             venue="polymarket",
             market_id="pm-aligned",
             title="Will Bitcoin close above $100,000 on December 31, 2026?",
+            observed_at="2026-12-12T11:00:00Z",
             probability_yes=0.64,
             close_time_iso="2026-12-31T23:59:00Z",
             resolution_criteria="Resolves Yes if Bitcoin closing price exceeds $100,000.",
@@ -258,6 +261,7 @@ class TestResearchModule(unittest.TestCase):
             venue="polymarket",
             market_id="pm-trap",
             title="Will Bitcoin touch $120,000 intraday before December 31, 2027?",
+            observed_at="2026-12-12T11:00:00Z",
             probability_yes=0.88,
             close_time_iso="2027-12-31T23:59:00Z",
             resolution_criteria="Resolves Yes if intraday price touches $120,000.",
@@ -272,6 +276,7 @@ class TestResearchModule(unittest.TestCase):
         self.assertFalse(pipeline.enable_url_fetch)
         briefing = pipeline.build_briefing(
             q,
+            now_utc=datetime(2026, 12, 12, 13, tzinfo=timezone.utc),
             resolution_criteria="Check https://example.org/official-rule for closing price > $100,000.",
             candidate_markets=[mismatched_market, aligned_market],
             enable_market_lookup=True,

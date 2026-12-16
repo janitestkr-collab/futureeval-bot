@@ -71,7 +71,7 @@ class TestMarketMatchersAndDiffGate(unittest.TestCase):
         self.assertEqual(res.rejection_reasons, ())
         self.assertGreater(res.confidence_score, 0.7)
 
-    def test_l2_diff_gate_rejects_missing_close_dates(self) -> None:
+    def test_diff_gate_rejects_missing_close_dates(self) -> None:
         mkt_no_close = MarketQuote(
             venue="polymarket",
             market_id="m-noclose",
@@ -106,7 +106,7 @@ class TestMarketMatchersAndDiffGate(unittest.TestCase):
         self.assertFalse(r2.accepted)
         self.assertIn("missing_close_timestamp", r2.rejection_reasons)
 
-        # L2 regression: trailing garbage like "2026-01-01junk" MUST be rejected (no prefix slicing)
+        # trailing garbage like "2026-01-01junk" MUST be rejected (no prefix slicing)
         self.assertIsNone(parse_iso_datetime("2026-01-01junk"))
         self.assertIsNone(parse_iso_datetime("2026-01-01T12:00:00Zjunk"))
         self.assertIsNotNone(parse_iso_datetime("2026-01-01"))

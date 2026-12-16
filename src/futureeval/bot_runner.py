@@ -7,7 +7,7 @@ Strict Compliance Architecture (`Metaculus post 28751` & `post 38928`):
      1 verified submission (HTTP 201 forecast + HTTP 201 attached private comment) across all 4 types.
    - `live-tournament`: Enforces the Blind Telemetry Firewall and strict tournament/status/close/my_forecasts checks.
 2. Crash-Safe Two-Phase Idempotency Ledger (SQLite or JSON):
-   - Hashes `question_id` and `post_id` with SHA-256 (zero plaintext IDs, probabilities, or text persisted).
+   - Uses keyed HMAC-SHA256 for identifiers and stores no probabilities or reasoning.
    - Persists `forecast_posted` immediately after HTTP 201 forecast receipt and BEFORE comment POST so a
      comment 503 never triggers a duplicate forecast POST; re-runs recover only the missing private comment
      or halt on ambiguous state.
@@ -25,6 +25,7 @@ import math
 import os
 import sqlite3
 import sys
+import threading
 import time
 import urllib.parse
 import warnings
@@ -33,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence, TextIO
 
-from futureeval.calibration import parse_utc_timestamp
+from futureeval.calibration import CalibrationHistory, parse_utc_timestamp
 from futureeval.cdf import synthesize_uniform_cdf
 from futureeval.data_fetch import sanitize_env
 from futureeval.llm_committee import (
@@ -56,6 +57,7 @@ from futureeval.research import (
     DivergentResearchPipeline,
     HttpStatusError,
     HttpTransport,
+    PublicEvidenceClient,
     PrimarySourceExtractor,
     urllib_transport,
 )
@@ -573,6 +575,7 @@ class OpenQuestionEnvelope:
                 question_weight=float(q.get("question_weight", 1.0) or 1.0),
                 unit=str(q.get("unit") or ""),
                 actual_close_time=close_time,
+                open_time=q.get("open_time") or post.get("open_time"),
                 actual_resolve_time=q.get("scheduled_resolve_time") or post.get("scheduled_resolve_time"),
             )
         except ValueError:
@@ -603,11 +606,10 @@ class OpenQuestionEnvelope:
 
 class ForecastLedger:
     """Crash-safe two-phase 1-forecast-per-question idempotency ledger (SQLite or JSON).
-
-    Privacy & durability guarantees:
-    - Hashes `question_id` and `post_id` using SHA-256 so NO plaintext question/post IDs,
-      probabilities, CDFs, or reasoning text are ever persisted to disk or shared CI caches.
-    - Supports two-phase submission states:
+    Privacy and durability:
+    - Write modes require keyed HMAC-SHA256 identifiers, with no persisted
+      probability vectors, question content or reasoning.
+    - An exclusive lock covers the full run. Reserve before the first POST.
         `forecast_posted` -> persisted IMMEDIATELY after HTTP 201 forecast receipt, BEFORE comment POST
         `submitted`       -> persisted after HTTP 201 private comment receipt + attachment verification
         `ambiguous`       -> persisted on uncertain forecast POST timeout/disconnect (blocks blind retry)
@@ -618,6 +620,8 @@ class ForecastLedger:
         self,
         path: str | Path,
         *,
+        require_existing: bool = False,
+        create_only: bool = False,
         hash_namespace: str = "futureeval-ledger-v2",
         hmac_key: str | bytes | None = None,
     ) -> None:
@@ -656,13 +660,82 @@ class ForecastLedger:
                     stacklevel=2,
                 )
 
-        if not self._is_memory:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self._is_json:
-            if not self.path.exists():
-                self._write_json_atomic({"schema_version": 2, "records": {}})
-        else:
+        self._owner: int | None = None
+        if self._is_memory:
             self._init_sqlite()
+            return
+        if self.path.is_symlink():
+            raise RuntimeError("Ledger aliases are not allowed")
+        self.path = self.path.resolve()
+        if not require_existing:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self.writer():
+            exists = self.path.exists()
+            if require_existing and not exists:
+                raise FileNotFoundError("Private ledger unavailable")
+            if create_only and exists:
+                raise FileExistsError("Ledger already exists")
+            if exists and (not self.path.is_file() or self.path.stat().st_nlink != 1
+                           or not self.path.stat().st_size):
+                raise RuntimeError("Invalid ledger file")
+            if self._is_json:
+                if not exists:
+                    self._write_json_atomic({"schema_version": 2, "records": {}})
+                self._read_json()
+            elif not exists:
+                self.path.touch(mode=0o600, exist_ok=False)
+                self._init_sqlite()
+            else:
+                self.check_ready()
+
+    @contextlib.contextmanager
+    def writer(self):
+        """Exclusive across initialization and each complete run, including HTTP calls.
+
+        No timeout takeover. An interrupted process leaves a lock for manual reconciliation.
+        """
+        if self._is_memory:
+            yield
+            return
+        lock = self.path.with_name(self.path.name + ".lock")
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            self._lock_stat = os.fstat(fd)
+        finally:
+            os.close(fd)
+        self._owner = threading.get_ident()
+        interrupted = False
+        try:
+            yield
+        except BaseException as exc:
+            interrupted = not isinstance(exc, Exception)
+            raise
+        finally:
+            try:
+                if not interrupted:
+                    self._check_lock()
+                    lock.unlink()
+            finally:
+                self._owner = None
+
+    def _check_lock(self) -> None:
+        lock = self.path.with_name(self.path.name + ".lock")
+        if self._owner != threading.get_ident() or not os.path.samestat(self._lock_stat, lock.lstat()):
+            raise RuntimeError("Ledger ownership lost")
+
+    def check_ready(self) -> None:
+        if self._is_memory or not getattr(self, "uses_secret_hmac_key", False):
+            raise RuntimeError("Write mode requires private keyed state")
+        self._check_lock()
+        if self._is_json:
+            self._read_json()
+            return
+        with self._sqlite_conn() as conn:
+            if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise RuntimeError("Ledger integrity check failed")
+            statuses = conn.execute("SELECT DISTINCT status FROM forecasted_questions_v2")
+            if any(row[0] not in LEDGER_BLOCKING_STATUSES for row in statuses):
+                raise RuntimeError("Invalid ledger state")
 
     def close(self) -> None:
         if self._mem_conn is not None:
@@ -672,20 +745,35 @@ class ForecastLedger:
                 self._mem_conn = None
 
     @contextlib.contextmanager
-    def _sqlite_conn(self):
+    def _sqlite_conn(self, *, initialize: bool = False):
         if self._is_memory:
             if self._mem_conn is None:
                 self._mem_conn = sqlite3.connect(":memory:")
             yield self._mem_conn
         else:
-            conn = sqlite3.connect(self.path)
+            if self._owner is not None:
+                self._check_lock()
+            conn = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=0)
             try:
+                journal = "PRAGMA journal_mode=WAL" if initialize else "PRAGMA journal_mode"
+                if conn.execute(journal).fetchone()[0] != "wal":
+                    raise RuntimeError("Persistent WAL required")
+                conn.execute("PRAGMA synchronous=FULL")
+                if conn.execute("PRAGMA synchronous").fetchone()[0] != 2:
+                    raise RuntimeError("Full synchronization required")
+                if not initialize:
+                    binding = conn.execute("SELECT digest FROM ledger_identity").fetchall()
+                    if binding != [(self._hmac_hex("key", "binding"),)]:
+                        raise RuntimeError("Unexpected ledger identity")
                 yield conn
             finally:
                 conn.close()
 
     def _init_sqlite(self) -> None:
-        with self._sqlite_conn() as conn:
+        with self._sqlite_conn(initialize=True) as conn:
+            if not self._is_memory:
+                conn.execute("CREATE TABLE ledger_identity (digest TEXT NOT NULL)")
+                conn.execute("INSERT INTO ledger_identity VALUES (?)", (self._hmac_hex("key", "binding"),))
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS forecasted_questions_v2 (
@@ -719,8 +807,9 @@ class ForecastLedger:
 
     def _write_json_atomic(self, data: dict[str, Any]) -> None:
         tmp_path = self.path.with_suffix(".json.tmp")
+        data["binding"] = self._hmac_hex("key", "binding")
         serialized = serialize_json_strict(data)
-        with open(tmp_path, "w", encoding="utf-8") as fh:
+        with open(tmp_path, "x", encoding="utf-8") as fh:
             fh.write(serialized)
             fh.flush()
             os.fsync(fh.fileno())
@@ -730,6 +819,10 @@ class ForecastLedger:
         data = json.loads(self.path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("records"), dict):
             raise RuntimeError("Corrupt JSON ledger structure")
+        if (data.get("binding") != self._hmac_hex("key", "binding")
+                or any(not isinstance(row, dict) or row.get("status") not in LEDGER_BLOCKING_STATUSES
+                       for row in data["records"].values())):
+            raise RuntimeError("Invalid JSON ledger identity or status")
         return data
 
     def get_status(self, question_id: int, *, mode: str = "live-tournament") -> str | None:
@@ -835,10 +928,36 @@ class ForecastLedger:
             status=status,
             forecast_http_status=forecast_http_status,
             comment_http_status=comment_http_status,
-            allow_transition_from=frozenset(),
+            allow_transition_from=frozenset({"reserved"}) if status == "submitted" else frozenset(),
         )
 
-    def _upsert_state(
+    def _upsert_state(self, **values: Any) -> None:
+        if self._is_memory or self._owner == threading.get_ident():
+            if not self._is_memory:
+                self._check_lock()
+            self._write_state(**values)
+        else:
+            with self.writer():
+                self._write_state(**values)
+
+    def release_rejected(self, question_id: int, mode: str) -> None:
+        """Allow retry only after a confirmed empty server lookup."""
+        self._check_lock()
+        key = self._hash_question(question_id, mode)
+        if self._is_json:
+            data = self._read_json()
+            if data["records"][key]["status"] != "reserved":
+                raise RuntimeError("Reservation missing")
+            del data["records"][key]
+            self._write_json_atomic(data)
+        else:
+            with self._sqlite_conn() as conn:
+                if conn.execute("DELETE FROM forecasted_questions_v2 WHERE question_hash=? AND status='reserved'",
+                                (key,)).rowcount != 1:
+                    raise RuntimeError("Reservation missing")
+                conn.commit()
+
+    def _write_state(
         self,
         *,
         question_id: int,
@@ -850,6 +969,8 @@ class ForecastLedger:
         comment_http_status: int | None,
         allow_transition_from: frozenset[str],
     ) -> None:
+        if status not in LEDGER_BLOCKING_STATUSES:
+            raise ValueError("Unknown ledger state")
         qhash = self._hash_question(question_id, mode)
         phash = self._hash_post(post_id, mode)
         thash = self._hash_tournament(tournament)
@@ -1088,7 +1209,7 @@ class MetaculusBotClient:
             )
             url = f"{self.base_url}/posts/?{qs}"
             status, raw, _hdrs = self._transport("GET", url, self._headers(), None, self.timeout)
-            # L1: Re-check deadline immediately after EVERY page fetch (including last empty page)
+            # Re-check deadline immediately after EVERY page fetch (including last empty page)
             if deadline is not None and time.monotonic() >= deadline:
                 self.last_fetch_timed_out = True
             if status != 200:
@@ -1402,7 +1523,7 @@ class MetaculusBotClient:
                 status, raw, _hdrs = self._transport(
                     "GET", current_url, self._headers(), None, min(self.timeout, 15.0)
                 )
-                # C1: HTTP 404 or any non-200 MUST be treated as UNKNOWN (None), NEVER "confirmed absent"!
+                # HTTP 404 or any non-200 MUST be treated as UNKNOWN (None), NEVER "confirmed absent"!
                 if status != 200:
                     return None
 
@@ -1439,7 +1560,7 @@ class MetaculusBotClient:
                     return None
                 current_url = resolved_next
 
-            # C1: Safety page cap reached while `next` still remains -> UNKNOWN (halt, never duplicate POST!)
+            # Safety page cap reached while `next` still remains -> UNKNOWN (halt, never duplicate POST!)
             return None
         except Exception:
             return None
@@ -1599,7 +1720,7 @@ class AutonomousBotRunner:
         self.metaculus = metaculus_client
         self.research = research_pipeline
         self.committee = committee
-        # M2: Dry-run ALWAYS uses an isolated in-memory ledger and never mutates production state
+        # Dry-run ALWAYS uses an isolated in-memory ledger and never mutates production state
         self.ledger = ForecastLedger(":memory:") if self.mode == "dry-run" else ledger
         self.min_credits_usd = float(min_credits_usd)
         self.max_questions_per_run = int(max_questions_per_run)
@@ -1667,7 +1788,7 @@ class AutonomousBotRunner:
             self.firewall.mark_budget_halted()
             return False
         except Exception:
-            # C2: Count balance errors as halts (fail closed)
+            # Count balance errors as halts (fail closed)
             self.firewall.record_error()
             self.firewall.mark_budget_halted()
             return False
@@ -1678,7 +1799,7 @@ class AutonomousBotRunner:
     ) -> list[OpenQuestionEnvelope]:
         """Select 1 eligible question per each of the 4 distinct types for `#32977` smoke test.
 
-        Two-pass priority (C1):
+        Two-pass priority:
           1. Prioritize ALL existing `forecast_posted` recovery questions per type FIRST so a new
              question appearing on page 1 never strands an incomplete recovery or creates a 5th forecast.
           2. Fill remaining uncovered question types with eligible fresh questions.
@@ -1700,12 +1821,12 @@ class AutonomousBotRunner:
             if status == "submitted":
                 self.firewall.record_duplicate_skip()
                 continue
-            if status == "ambiguous":
+            if status in {"ambiguous", "reserved"}:
                 self.firewall.record_error()
                 self.last_run_complete = False
                 continue
             if status == "forecast_posted":
-                # C1: Prioritize comment-only recovery even when server `my_forecasts` is populated!
+                # Prioritize comment-only recovery even when server `my_forecasts` is populated!
                 recovery_envs.append(env)
                 covered_types.add(q.question_type)
                 continue
@@ -1720,7 +1841,7 @@ class AutonomousBotRunner:
                 self.firewall.record_duplicate_skip()
                 continue
             if env.has_existing_server_forecast is None:
-                # H2: Refuse unknown `my_forecasts` unless verified empty via authenticated lookup
+                # Refuse unknown `my_forecasts` unless verified empty via authenticated lookup
                 self.firewall.record_error()
                 self.last_run_complete = False
                 continue
@@ -1741,6 +1862,12 @@ class AutonomousBotRunner:
     ) -> bool:
         """Execute crash-safe two-phase submission (or optional atomic endpoint)."""
         if deadline is not None and time.monotonic() >= deadline:
+            raise _RunDeadlineExceeded()
+        self.ledger.record_forecast(question_id=q.question_id, post_id=q.post_id,
+                                    mode=self.mode, tournament=self.tournament, status="reserved")
+        self.ledger._check_lock()
+        if deadline is not None and time.monotonic() >= deadline:
+            self.ledger.release_rejected(q.question_id, self.mode)
             raise _RunDeadlineExceeded()
 
         if self.use_atomic_endpoint:
@@ -1764,6 +1891,8 @@ class AutonomousBotRunner:
                             mode=self.mode,
                             tournament=self.tournament,
                         )
+                    else:
+                        self.ledger.release_rejected(q.question_id, self.mode)
                 raise
             except Exception:
                 has_fc = self.metaculus.check_server_has_forecast(q.post_id, q.question_id)
@@ -1782,8 +1911,10 @@ class AutonomousBotRunner:
                         mode=self.mode,
                         tournament=self.tournament,
                     )
+                else:
+                    self.ledger.release_rejected(q.question_id, self.mode)
                 raise
-            # C1: Single HTTP 201 atomic request counted ONCE
+            # Single HTTP 201 atomic request counted ONCE
             self.firewall.record_http_success(status)
             self.ledger.record_forecast(
                 question_id=q.question_id,
@@ -1819,6 +1950,8 @@ class AutonomousBotRunner:
                         mode=self.mode,
                         tournament=self.tournament,
                     )
+                else:
+                    self.ledger.release_rejected(q.question_id, self.mode)
             raise
         except Exception:
             # Timeout / connection drop: verify my_forecasts; if uncertain, mark ambiguous so we NEVER duplicate
@@ -1838,9 +1971,11 @@ class AutonomousBotRunner:
                     mode=self.mode,
                     tournament=self.tournament,
                 )
+            else:
+                self.ledger.release_rejected(q.question_id, self.mode)
             raise
 
-        # C1 CRITICAL: Immediately persist `forecast_posted` BEFORE attempting comment POST!
+        # Immediately persist `forecast_posted` BEFORE attempting comment POST!
         self.ledger.record_forecast_posted(
             question_id=q.question_id,
             post_id=q.post_id,
@@ -1850,11 +1985,12 @@ class AutonomousBotRunner:
         )
         self.firewall.record_http_success(fc_status)
 
-        # L1: If deadline elapsed after forecast acceptance, stop cleanly while preserving `forecast_posted`!
+        # If deadline elapsed after forecast acceptance, stop cleanly while preserving `forecast_posted`!
         if deadline is not None and time.monotonic() >= deadline:
             raise _RunDeadlineExceeded()
 
         # Phase 2: POST mandatory private comment (HTTP 201 + ForecastSerializer value/type verification)
+        self.ledger.check_ready()
         cm_status = self.metaculus.submit_private_comment(
             q, comment_payload, expected_forecast=forecast_payload[0]
         )
@@ -1924,6 +2060,7 @@ class AutonomousBotRunner:
             ),
             forecast_display="Attached via included_forecast (crash recovery).",
         )
+        self.ledger.check_ready()
         cm_status = self.metaculus.submit_private_comment(
             q, recovery_payload, expected_forecast=expected_fc
         )
@@ -1945,21 +2082,36 @@ class AutonomousBotRunner:
         questions_override: Sequence[OpenQuestionEnvelope] | None = None,
     ) -> dict[str, Any]:
         """Execute one Zero-HITL polling + forecasting cycle and emit strictly blind telemetry."""
-        # H2: Ban fixture overrides in ALL write modes
+        # Ban fixture overrides in ALL write modes
         if questions_override is not None and self.mode != "dry-run":
             raise ValueError("questions_override is strictly forbidden in write modes")
 
+        self.last_run_complete = False
+        if self.mode == "dry-run":
+            self._run_owned(questions_override)
+        else:
+            try:
+                with self.ledger.writer():
+                    self.ledger.check_ready()
+                    self._run_owned(None)
+            except (OSError, RuntimeError, sqlite3.Error, ValueError):
+                self.last_run_complete = False
+                self.firewall.record_error()
+        return self.firewall.emit_summary()
+
+    def _run_owned(self, questions_override: Sequence[OpenQuestionEnvelope] | None) -> None:
         self.smoke_types_completed = set()
         self.last_run_complete = True
         deadline = time.monotonic() + max(self.run_timeout_seconds, 1.0)
 
         if self.mode != "dry-run":
             self.committee.client.begin_run_budget()
+            self.ledger._check_lock()
 
         # Step 1: Pre-flight budget check (skipped with 0 network calls in dry-run)
         if not self._check_budget_or_halt(estimated_call_cost_usd=self.estimated_call_cost_usd):
             self.last_run_complete = False
-            return self.firewall.emit_summary()
+            return
 
         # Step 2: Acquire target questions
         if self.mode == "dry-run":
@@ -1978,7 +2130,7 @@ class AutonomousBotRunner:
             except Exception:
                 self.firewall.record_error()
                 self.last_run_complete = False
-                return self.firewall.emit_summary()
+                return
 
         if self.mode == "bot-testing-area":
             envelopes = self._select_smoke_candidates(envelopes)
@@ -1986,7 +2138,7 @@ class AutonomousBotRunner:
                 # Cannot guarantee all 4 distinct types on #32977 -> incomplete smoke run
                 self.last_run_complete = False
         elif self.mode == "live-tournament" and envelopes:
-            # C1: Prioritize pending `forecast_posted` recoveries ahead of fresh questions
+            # Prioritize pending `forecast_posted` recoveries ahead of fresh questions
             recovery_live: list[OpenQuestionEnvelope] = []
             other_live: list[OpenQuestionEnvelope] = []
             for env in envelopes:
@@ -1995,7 +2147,7 @@ class AutonomousBotRunner:
                 except Exception:
                     self.firewall.record_error()
                     self.last_run_complete = False
-                    return self.firewall.emit_summary()
+                    return
                 if st == "forecast_posted":
                     recovery_live.append(env)
                 else:
@@ -2008,13 +2160,13 @@ class AutonomousBotRunner:
             if processed >= self.max_questions_per_run:
                 break
             if self.mode != "dry-run" and (deadline - time.monotonic()) < 15.0:
-                # L1: Stopping early due to wall-clock timeout MUST mark run incomplete (non-zero exit)
+                # Stopping early due to wall-clock timeout MUST mark run incomplete (non-zero exit)
                 self.last_run_complete = False
                 break
 
             q = env.question
 
-            # C1 + M1: Inspect ledger BEFORE server `my_forecasts` skip so `forecast_posted` recovers cleanly!
+            # Inspect ledger BEFORE server `my_forecasts` skip so `forecast_posted` recovers cleanly!
             try:
                 ledger_status = self.ledger.get_status(q.question_id, mode=self.mode)
             except Exception:
@@ -2026,14 +2178,14 @@ class AutonomousBotRunner:
                 self.firewall.record_duplicate_skip()
                 continue
 
-            if ledger_status == "ambiguous":
-                # C1: Halt/error on ambiguous prior state; NEVER duplicate forecast POST
+            if ledger_status in {"ambiguous", "reserved"}:
+                # Halt/error on ambiguous prior state; NEVER duplicate forecast POST
                 self.firewall.record_error()
                 self.last_run_complete = False
                 continue
 
             if ledger_status == "forecast_posted":
-                # C1: Recover ONLY the missing private comment — NEVER re-POST forecast!
+                # Recover ONLY the missing private comment — NEVER re-POST forecast!
                 self.firewall.record_attempt()
                 processed += 1
                 try:
@@ -2047,8 +2199,8 @@ class AutonomousBotRunner:
                 except _RunDeadlineExceeded:
                     self.last_run_complete = False
                     break
-                except _RecoveryLookupAmbiguous:
-                    # C1: Halt ALL remaining writes in this run when comment/forecast lookup is ambiguous
+                except (_RecoveryLookupAmbiguous, OSError, sqlite3.Error):
+                    # Halt ALL remaining writes in this run when comment/forecast lookup is ambiguous
                     self.firewall.record_error()
                     self.last_run_complete = False
                     break
@@ -2062,12 +2214,12 @@ class AutonomousBotRunner:
                     self.firewall.record_duplicate_skip()
                     continue
                 if env.has_existing_server_forecast is None:
-                    # H2: Refuse to forecast when `my_forecasts` could not be verified empty
+                    # Refuse to forecast when `my_forecasts` could not be verified empty
                     self.firewall.record_error()
                     self.last_run_complete = False
                     continue
 
-            # M2: Strict zero-network offline validation path for dry-run
+            # Strict zero-network offline validation path for dry-run
             if self.mode == "dry-run":
                 self.firewall.record_attempt()
                 processed += 1
@@ -2089,7 +2241,7 @@ class AutonomousBotRunner:
                     self.firewall.record_error()
                 continue
 
-            # C2: Reserve worst-case question budget BEFORE research + committee LLM calls
+            # Reserve worst-case question budget BEFORE research + committee LLM calls
             question_est_cost = self.estimated_call_cost_usd * (len(self.committee.models) + 1)
             if not self._check_budget_or_halt(estimated_call_cost_usd=question_est_cost):
                 self.last_run_complete = False
@@ -2115,7 +2267,7 @@ class AutonomousBotRunner:
                     min_credits_usd=self.min_credits_usd,
                     estimated_call_cost_usd=self.estimated_call_cost_usd,
                 )
-                # L1: Enforce deadline right after committee inference BEFORE posting any new forecast
+                # Enforce deadline right after committee inference BEFORE posting any new forecast
                 if time.monotonic() >= deadline:
                     raise _RunDeadlineExceeded()
                 forecast_payload, comment_payload = self._build_payloads(result)
@@ -2134,6 +2286,10 @@ class AutonomousBotRunner:
                 self.firewall.mark_budget_halted()
                 self.last_run_complete = False
                 break
+            except (OSError, sqlite3.Error):
+                self.firewall.record_error()
+                self.last_run_complete = False
+                break
             except Exception:
                 self.firewall.record_error()
                 self.last_run_complete = False
@@ -2143,7 +2299,7 @@ class AutonomousBotRunner:
         if self.mode == "bot-testing-area" and self.smoke_types_completed != set(SMOKE_REQUIRED_TYPES):
             self.last_run_complete = False
 
-        # L1: Final deadline check BEFORE summary & optional credits refresh
+        # Final deadline check BEFORE summary & optional credits refresh
         if self.mode != "dry-run" and time.monotonic() >= deadline:
             self.last_run_complete = False
 
@@ -2162,7 +2318,6 @@ class AutonomousBotRunner:
             if time.monotonic() >= deadline:
                 self.last_run_complete = False
 
-        return self.firewall.emit_summary()
 
 
 def _load_fixture_envelopes(path: Path) -> list[OpenQuestionEnvelope]:
@@ -2212,9 +2367,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ledger-path",
-        default="state/forecast_ledger.sqlite3",
-        help="Path to SHA-256 hashed idempotency ledger (.sqlite3 or .json; ignored in dry-run).",
+        default="",
+        help="Absolute path to a private local SQLite ledger outside the checkout.",
     )
+    parser.add_argument("--init-ledger", action="store_true",
+                        help="Create a new private ledger offline, without running the bot.")
     parser.add_argument(
         "--min-credits",
         type=float,
@@ -2233,6 +2390,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=600.0,
         help="Soft wall-clock runtime budget in seconds for the polling cycle (default: 600).",
     )
+    parser.add_argument("--calibration-history", help="Optional private frozen binary pools, outside the checkout.")
+    parser.add_argument("--disable-public-feeds", action="store_true", help="Skip keyless news fallbacks.")
     parser.add_argument(
         "--disable-markets",
         action="store_true",
@@ -2271,7 +2430,7 @@ def _make_outside_view_researcher(
                 "content": f"Question: {question.title}\nCriteria: {criteria[:800]}",
             },
         ]
-        # H3: OpenRouter web search plugin stays OFF by default until account Exa-exclusion is verified
+        # OpenRouter web search plugin stays OFF by default until account Exa-exclusion is verified
         return or_client.chat_completion(
             model_id,
             messages,
@@ -2285,6 +2444,22 @@ def _make_outside_view_researcher(
     return _outside_view
 
 
+def _private_ledger(path: str, *, initialize: bool) -> ForecastLedger:
+    db = Path(path)
+    key = os.environ.get("LEDGER_HMAC_KEY", "").strip()
+    if (not key or not db.is_absolute() or db.suffix != ".sqlite3" or db.is_symlink()
+            or db.resolve().is_relative_to(Path(__file__).resolve().parents[2])
+            or db.as_posix().startswith("//")):
+        raise RuntimeError("Use a private local ledger and a dedicated key")
+    if initialize:
+        db.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    if os.name == "posix":
+        for item in (db.parent, db) if db.exists() else (db.parent,):
+            if item.stat().st_uid != os.getuid() or item.stat().st_mode & 0o077:
+                raise RuntimeError("Ledger and directory must be owner-only")
+    return ForecastLedger(db, hmac_key=key, require_existing=not initialize, create_only=initialize)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     sanitize_env()
     try:
@@ -2292,9 +2467,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.fixture and args.mode != "dry-run":
             raise ValueError("--fixture is only permitted in --mode dry-run")
         validate_mode_and_tournament(args.mode, args.tournament)
+        if args.init_ledger:
+            if args.mode != "dry-run" or args.fixture or args.tournament:
+                raise ValueError("Ledger initialization is a separate offline action")
+            _private_ledger(args.ledger_path, initialize=True).close()
+            return 0
 
         if args.mode == "dry-run":
-            # M2: Strict zero-network, isolated in-memory ledger, zero API key lookups
+            # Strict zero-network, isolated in-memory ledger, zero API key lookups
             or_client = OpenRouterClient(api_key="", transport=_blocked_dry_run_transport)
             committee = MultiModelCommittee(or_client)
             research = DivergentResearchPipeline(
@@ -2308,12 +2488,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             metaculus = MetaculusBotClient(token="", transport=_blocked_dry_run_transport)
             ledger = ForecastLedger(":memory:")
         else:
+            ledger = _private_ledger(args.ledger_path, initialize=False)
             or_client = OpenRouterClient(
                 allow_online_search=False,
                 min_credits_usd=args.min_credits,
             )
-            committee = MultiModelCommittee(or_client)
+            history = None
+            if args.calibration_history:
+                source = Path(args.calibration_history)
+                if (not source.is_absolute() or source.resolve().is_relative_to(Path(__file__).resolve().parents[2])
+                        or not source.is_file() or source.stat().st_size > 2_000_000):
+                    raise ValueError("Expected a private calibration file")
+                history = CalibrationHistory.from_records(json.loads(source.read_text(encoding="utf-8")))
+            committee = MultiModelCommittee(or_client, history=history)
             research = DivergentResearchPipeline(
+                public_sources=None if args.disable_public_feeds else PublicEvidenceClient(),
                 polymarket_client=None if args.disable_markets else PolymarketGammaClient(),
                 kalshi_client=None if args.disable_markets else KalshiPublicClient(),
                 outside_view_fn=_make_outside_view_researcher(
@@ -2323,10 +2512,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 enable_url_fetch=False,
             )
             metaculus = MetaculusBotClient()
-            ledger = ForecastLedger(
-                args.ledger_path,
-                hmac_key=os.environ.get("LEDGER_HMAC_KEY") or metaculus.token or None,
-            )
 
         runner = AutonomousBotRunner(
             mode=args.mode,
@@ -2354,7 +2539,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.flush()
         return 2
     except Exception:
-        # M1: Top-level fixed opaque error code (never emit raw exceptions, URLs, or bodies)
+        # Top-level fixed opaque error code (never emit raw exceptions, URLs, or bodies)
         sys.stdout.write(json.dumps({"error_code": "ERR_RUNTIME_FAILURE"}) + "\n")
         sys.stdout.flush()
         return 1

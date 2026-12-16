@@ -87,7 +87,7 @@ class TestOfficialMetaculusScoring(unittest.TestCase):
         self.assertAlmostEqual(s_disc[0], expected_half, places=9)
         self.assertAlmostEqual(sum(s_num), 0.0, places=9)
 
-    def test_linear_and_log_zero_point_scaling_including_m5_inverted_log(self) -> None:
+    def test_linear_and_log_zero_point_scaling_including_inverted_log(self) -> None:
         sc_lin = ScalingSpec(10.0, 110.0, True, True, zero_point=None, inbound_outcome_count=200)
         self.assertAlmostEqual(scaled_to_unscaled(60.0, sc_lin), 0.5, places=9)
         self.assertAlmostEqual(unscaled_to_scaled(0.5, sc_lin), 60.0, places=9)
@@ -108,14 +108,14 @@ class TestOfficialMetaculusScoring(unittest.TestCase):
         self.assertEqual(resolution_to_bucket_index(math.sqrt(1000.0), q), 50)
         self.assertEqual(resolution_to_bucket_index(math.sqrt(1000.0) * 1.05, q), 51)
 
-        # M5 regression: inverted log scale [0, 9] with zero_point=10 and value=11 -> upper bucket M+1 (NOT 0!)
+        # inverted log scale [0, 9] with zero_point=10 and value=11 -> upper bucket M+1 (NOT 0!)
         sc_inv = ScalingSpec(0.0, 9.0, True, True, zero_point=10.0, inbound_outcome_count=10)
         q_inv = QuestionSpec(2, 2, "numeric", "Inverted log", scaling=sc_inv)
         self.assertGreater(scaled_to_unscaled(11.0, sc_inv), 1.0)
         self.assertEqual(resolution_to_bucket_index(11.0, q_inv), 11)
         self.assertEqual(resolution_to_bucket_index(-1.0, q_inv), 0)
 
-    def test_time_averaged_scores_and_m5_reverse_1by1_tournament_payouts(self) -> None:
+    def test_time_averaged_scores_and_reverse_1by1_tournament_payouts(self) -> None:
         f1 = TimedForecast("a", binary_prob_to_pmf(0.8), start_time=0.0, end_time=100.0)
         f2 = TimedForecast("b", binary_prob_to_pmf(0.5), start_time=50.0, end_time=100.0)
         base = evaluate_baseline_time_averaged([f1, f2], 1, 0.0, 100.0, 100.0, "binary")
@@ -139,7 +139,7 @@ class TestOfficialMetaculusScoring(unittest.TestCase):
         self.assertAlmostEqual(payouts["bot_a"], 500.0, places=2)
         self.assertAlmostEqual(payouts["bot_b"], 500.0, places=2)
 
-        # M5 regression: scores 10/9/8, pool=120, floor=50 -> reverse 1-by-1 exclusion yields 66.30/53.70/0
+        # scores 10/9/8, pool=120, floor=50 -> reverse 1-by-1 exclusion yields 66.30/53.70/0
         rev_payouts = compute_tournament_payouts(
             {"bot1": 10.0, "bot2": 9.0, "bot3": 8.0},
             prize_pool=120.0,

@@ -1,4 +1,4 @@
-"""Static security & public-hygiene tests (H1 workflow pinning/gates, H5 data separation, H6 scrub)."""
+"""Static security & public-hygiene tests (workflow pinning/gates, data separation, scrub)."""
 from __future__ import annotations
 
 import re
@@ -9,7 +9,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestWorkflowAndPublicHygiene(unittest.TestCase):
-    def test_h1_github_actions_workflow_gates_and_sha_pinning(self) -> None:
+    def test_github_actions_workflow_gates_and_sha_pinning(self) -> None:
         wf_path = REPO_ROOT / ".github" / "workflows" / "forecast.yml"
         self.assertTrue(wf_path.exists())
         text = wf_path.read_text(encoding="utf-8")
@@ -35,7 +35,7 @@ class TestWorkflowAndPublicHygiene(unittest.TestCase):
         assert dry_match is not None
         self.assertNotIn("secrets.", dry_match.group(1))
 
-        # H1: BOTH smoke_test AND live_forecast MUST require refs/heads/main (expression + exact case-sensitive shell gate)
+        # BOTH smoke_test AND live_forecast MUST require refs/heads/main (expression + exact case-sensitive shell gate)
         smoke_match = re.search(r"^\s{2}smoke_test:\n(.*?)(?=^\s{2}[a-z_]+:|\Z)", text, flags=re.MULTILINE | re.DOTALL)
         live_match = re.search(r"^\s{2}live_forecast:\n(.*?)(?=^\s{2}[a-z_]+:|\Z)", text, flags=re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(smoke_match)
@@ -46,13 +46,13 @@ class TestWorkflowAndPublicHygiene(unittest.TestCase):
             ref_gate_str = '[ "$GITHUB_REF" = "refs/heads/main" ]'
             self.assertIn(ref_gate_str, job_body, f"{job_name} missing exact case-sensitive GITHUB_REF gate")
 
-            # Exact GITHUB_REF gate MUST appear BEFORE checkout, cache restore, and ANY secret exposure
+            # The ref gate precedes checkout and secret exposure. No shared state transport.
             gate_idx = job_body.index(ref_gate_str)
             checkout_idx = job_body.index("actions/checkout@")
-            cache_restore_idx = job_body.index("actions/cache/restore@")
+            self.assertNotIn("actions/cache", job_body)
             first_secret_idx = job_body.index("secrets.")
             self.assertLess(gate_idx, checkout_idx, f"{job_name}: GITHUB_REF gate must precede checkout")
-            self.assertLess(gate_idx, cache_restore_idx, f"{job_name}: GITHUB_REF gate must precede cache restore")
+            self.assertNotIn("artifact@", job_body)
             self.assertLess(gate_idx, first_secret_idx, f"{job_name}: GITHUB_REF gate must precede secrets")
 
             # Bot secrets MUST be scoped strictly to the single bot execution step
@@ -65,20 +65,19 @@ class TestWorkflowAndPublicHygiene(unittest.TestCase):
             )
             self.assertIn("scripts/run_bot.py", secret_steps[0])
 
-            # Cache save MUST NOT execute if ref_gate failed
+            # Write steps require a successful case-sensitive ref gate.
             self.assertIn("steps.ref_gate.outcome == 'success'", job_body)
 
-        # H1: live_forecast MUST pin target to vars.TARGET_TOURNAMENT and exclude 32977 / bot-testing-area
+        # live_forecast MUST pin target to vars.TARGET_TOURNAMENT and exclude 32977 / bot-testing-area
         self.assertIn("inputs.tournament_id == vars.TARGET_TOURNAMENT", live_match.group(1))
         self.assertIn("vars.TARGET_TOURNAMENT != '32977'", live_match.group(1))
         self.assertIn("vars.TARGET_TOURNAMENT != 'bot-testing-area'", live_match.group(1))
 
-        # C1: Actions cache keys MUST include github.run_attempt
-        self.assertIn("${{ github.run_attempt }}", smoke_match.group(1))
-        self.assertIn("${{ github.run_attempt }}", live_match.group(1))
+        self.assertIn("vars.SMOKE_LEDGER_PATH", smoke_match.group(1))
+        self.assertIn("vars.LIVE_LEDGER_PATH", live_match.group(1))
 
-    def test_h5_h6_zero_cached_data_json_and_zero_internal_traces_in_public_repo(self) -> None:
-        # H5: Zero data/*.json files inside the MIT repository
+    def test_zero_cached_data_json_and_zero_internal_traces_in_public_repo(self) -> None:
+        # Zero data/*.json files inside the MIT repository
         data_dir = REPO_ROOT / "data"
         self.assertTrue((data_dir / "README.md").exists())
         self.assertEqual(list(data_dir.glob("*.json")), [])
@@ -87,7 +86,7 @@ class TestWorkflowAndPublicHygiene(unittest.TestCase):
         gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("data/*.json", gitignore)
 
-        # H6: Dynamic forbidden token patterns (constructed dynamically so this test stays clean)
+        # Dynamic forbidden token patterns (constructed dynamically so this test stays clean)
         forbidden_patterns = [
             re.compile("JA" + "NI", re.IGNORECASE),
             re.compile("PL" + "EUM", re.IGNORECASE),

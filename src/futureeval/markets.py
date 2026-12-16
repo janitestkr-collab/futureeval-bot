@@ -114,6 +114,8 @@ def _get_json(
                     last_code = status
                     raise RuntimeError(f"Market HTTP {status}")
                 raw = _read_stream_bounded(resp, max_bytes=max_bytes, deadline=deadline)
+                if len(raw) > max_bytes:
+                    raise RuntimeError("Oversized market response")
                 return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             last_code = int(exc.code)
@@ -158,6 +160,18 @@ def parse_iso_datetime(value: str | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def evidence_time(value: str | None) -> datetime | None:
+    """A date alone or an implicit timezone cannot establish point-in-time availability."""
+    if not isinstance(value, str) or not re.search(r"(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$", value):
+        return None
+    if value.endswith("-00:00") or re.search(r"\.\d{7,}", value):
+        return None
+    try:
+        return parse_iso_datetime(value)
+    except OverflowError:
+        return None
+
+
 def _parse_polymarket_market(m: dict[str, Any]) -> MarketQuote | None:
     outcomes = [str(x) for x in _parse_json_list(m.get("outcomes"))]
     prices_raw = _parse_json_list(m.get("outcomePrices"))
@@ -196,6 +210,7 @@ def _parse_polymarket_market(m: dict[str, Any]) -> MarketQuote | None:
         resolution_source=str(m.get("resolutionSource") or ""),
         volume=vol,
         url=f"https://polymarket.com/event/{slug}" if slug else "",
+        observed_at=m.get("updatedAt"),
         raw_outcomes=tuple(outcomes),
     )
 
@@ -220,11 +235,13 @@ class PolymarketGammaClient:
 
     def search_markets(self, query: str, limit: int = 10) -> list[MarketQuote]:
         qs = urllib.parse.urlencode({"q": query})
-        raw = _get_json(f"{self.base_url}/public-search?{qs}")
+        raw = _get_json(f"{self.base_url}/public-search?{qs}", timeout=4., retries=1)
         events = raw.get("events", []) if isinstance(raw, dict) else []
         quotes: list[MarketQuote] = []
         for ev in events:
             for m in ev.get("markets") or []:
+                if m.get("closed") or m.get("active") is False:
+                    continue
                 q = _parse_polymarket_market(m)
                 if q is not None:
                     quotes.append(q)
@@ -287,6 +304,7 @@ def _parse_kalshi_market(m: dict[str, Any]) -> MarketQuote | None:
         ask_yes=ask,
         volume=vol,
         url=f"https://kalshi.com/markets/{ticker}" if ticker else "",
+        observed_at=m.get("updated_time"),
         raw_outcomes=("Yes", "No"),
     )
 
@@ -315,7 +333,7 @@ class KalshiPublicClient:
 
     def fetch_open_markets(self, limit: int = 10, exclude_mve: bool = True) -> list[MarketQuote]:
         qs = urllib.parse.urlencode({"status": "open", "limit": int(limit)})
-        raw = _get_json(f"{self.base_url}/markets?{qs}")
+        raw = _get_json(f"{self.base_url}/markets?{qs}", timeout=4., retries=1)
         markets = raw.get("markets", []) if isinstance(raw, dict) else []
         quotes: list[MarketQuote] = []
         for m in markets:

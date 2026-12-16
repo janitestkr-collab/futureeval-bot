@@ -11,8 +11,8 @@ Implements:
    - Every rounded inbound step <= 0.2 * (200 / inbound_outcome_count) (= 40 / M)
 2. Fritsch-Carlson monotone piecewise cubic Hermite interpolation (PCHIP)
 3. Exact Student-t CDF (closed form for nu=4; Lentz regularized incomplete beta for general nu > 0)
-4. Fat-Tail CDF synthesis (`synthesize_fat_tail_cdf`): 95% PCHIP quantile CDF + 5% Student-t
-   protective wide tail, projected through `standardize_cdf()`.
+4. Fat-Tail CDF synthesis mixes PCHIP with local Gaussian and broad Student-t
+   kernels before constrained projection with a baseline-relative mass floor.
 """
 from __future__ import annotations
 
@@ -132,6 +132,8 @@ def standardize_cdf(
     open_lower_bound: bool,
     open_upper_bound: bool,
     expected_cdf_size: int | None = None,
+    *,
+    protect_support: bool = False,
 ) -> list[float]:
     """Server-exact implementation of Metaculus `_standardize_cdf()`.
 
@@ -190,6 +192,15 @@ def standardize_cdf(
     while np_round(min_step_int / unit, 9) < min_diff:
         min_step_int += 1
 
+    # Baseline spot = 50 * ln(p / reference). Reserve slightly more than
+    # exp(-2) of each legal bucket's reference mass, rounding UP on the lattice.
+    # The constrained projection redistributes only what the thin bins need.
+    tail_floor = OPEN_BOUND_MIN_TAIL
+    if protect_support:
+        reference = (1 - 0.05 * (int(open_lower_bound) + int(open_upper_bound))) / inbound
+        min_step_int = max(min_step_int, math.ceil(0.14 * reference * unit))
+        tail_floor = 0.14 * 0.05
+
     max_diff = 0.2 * DEFAULT_INBOUND_OUTCOME_COUNT / inbound
     max_step_int = min(unit, int(math.floor(max_diff * unit)))
     while max_step_int > 0 and np_round(max_step_int / unit, 9) > max_diff:
@@ -198,8 +209,8 @@ def standardize_cdf(
     if min_step_int > max_step_int:
         raise ValueError(f"Infeasible CDF constraints for inbound_outcome_count={inbound}")
 
-    lo_min = int(round(OPEN_BOUND_MIN_TAIL * unit)) if open_lower_bound else 0
-    hi_max = unit - int(round(OPEN_BOUND_MIN_TAIL * unit)) if open_upper_bound else unit
+    lo_min = math.ceil(tail_floor * unit) if open_lower_bound else 0
+    hi_max = unit - math.ceil(tail_floor * unit) if open_upper_bound else unit
 
     if open_lower_bound:
         lo_int = max(lo_min, min(hi_max, int(math.ceil(standardized[0] * unit - 1e-12))))
@@ -501,7 +512,9 @@ def synthesize_fat_tail_cdf(
     spread_inflation: float = 1.0,
     protective_scale_mult: float = 1.75,
 ) -> list[float]:
-    """Fat-Tail CDF Synthesizer: `(1 - w) * PCHIP + w * Student-t` protective tail."""
+    """Mix the shape-preserving interpolant with local Gaussian and broad Student-t kernels."""
+    if not all(math.isfinite(x) and x > 0 for x in (student_t_df, spread_inflation, protective_scale_mult)):
+        raise ValueError("Kernel parameters must be finite and positive")
     if len(quantiles) < 2:
         raise ValueError("At least 2 (prob, value) quantiles are required")
     if not (0.0 <= protective_weight <= 0.5):
@@ -519,6 +532,9 @@ def synthesize_fat_tail_cdf(
             raise ValueError("Quantile probabilities must be strictly increasing")
 
     us = [scaled_to_unscaled(x, scaling) for _, x in pairs]
+    for i in range(1, len(us)):
+        if us[i] < us[i - 1]:
+            raise ValueError("Quantiles must be non-decreasing")
     for i in range(1, len(us)):
         if us[i] <= us[i - 1]:
             us[i] = us[i - 1] + 1e-6
@@ -587,7 +603,8 @@ def synthesize_fat_tail_cdf(
         u_grid = i / inbound
         p_pchip = pchip_eval(clean_u, clean_p, slopes, u_grid)
         p_prot = student_t_cdf((u_grid - u50) / sigma_prot, df=student_t_df)
-        p_mix = (1.0 - protective_weight) * p_pchip + protective_weight * p_prot
+        gaussian = 0.5 * math.erfc((u50 - u_grid) / (math.sqrt(2) * max(sigma_core, 1 / inbound)))
+        p_mix = (1.0 - protective_weight) * p_pchip + protective_weight * (0.7 * p_prot + 0.3 * gaussian)
         p_mix = min(max(p_mix, 0.0), 1.0)
         if raw_cdf and p_mix < raw_cdf[-1]:
             p_mix = raw_cdf[-1]
@@ -598,6 +615,7 @@ def synthesize_fat_tail_cdf(
         open_lower_bound=scaling.open_lower_bound,
         open_upper_bound=scaling.open_upper_bound,
         expected_cdf_size=scaling.cdf_size,
+        protect_support=True,
     )
 
 

@@ -2,7 +2,7 @@
 
 A zero-dependency, pure **Python 3.12 standard library** autonomous forecasting bot built for the **Metaculus FutureEval Bot Tournament Series** (MiniBench & Seasonal FutureEval Main Tournaments).
 
-Licensed under the **MIT License** (`Copyright (c) 2026 Daerim Lee (needpair)`) for full transparency, reproducibility, and compliance with Metaculus open-source inspection rules (`post 28751`). Third-party historical datasets are excluded from this repository (see [data/README.md](data/README.md) for upstream licenses and optional local regeneration).
+Licensed under the [MIT License](LICENSE). Third-party historical datasets are excluded from this repository. See [data/README.md](data/README.md) for upstream licenses and optional local regeneration.
 
 ---
 
@@ -11,7 +11,8 @@ Licensed under the **MIT License** (`Copyright (c) 2026 Daerim Lee (needpair)`) 
 The bot synthesizes three complementary forecasting components across all four FutureEval question types (`binary`, `multiple_choice`, `numeric`, and `discrete`):
 
 1. **Divergent Dual-Lens Research & Legal Market Cross-Check (`src/futureeval/research.py` & `markets.py`)**
-   - **Lens 1 (Recent News):** Queries AskNews `/v1/news/search` unconditionally within the `1 <= hours_back <= 48` 1-call real-time window (zero archive bypass, cumulative session call cap; DeepNews disabled by default). Arbitrary primary-URL fetching (`enable_url_fetch`) is **disabled by default**; when explicitly opted in, `PrimarySourceExtractor` enforces `http`/`https`-only schemes, global-unicast-IP-only checks (blocking loopback, private, link-local, multicast, reserved, IPv4-mapped IPv6, and RFC 6598 `100.64.0.0/10`), fail-closed DNS resolution, DNS-pinned TLS connections with certificate/hostname verification, zero HTTP redirects, fail-closed `robots.txt` handling (blocking on `3xx`/`401`/`403`/`429`/`5xx` including `503`), streaming byte limits (`512 KiB` doc / `64 KiB` robots), and per-chunk wall-clock deadlines with remaining socket timeouts propagated before each read (without claiming OS thread preemption of a blocked syscall).
+   - **Lens 1 (Recent news).** Only timestamped records in `[run time - 48 hours, question open)` are eligible. Missing, ambiguous, expired or future opening times disable external evidence. The CLI first tries structured AskNews results within its call cap. It discards opaque summaries, DeepNews and undated page extracts. If no eligible articles survive, it queries [GDELT](https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/) and [Wikipedia revisions](https://www.mediawiki.org/wiki/API:Revisions) with bounded title terms. US rates questions also use [Federal Reserve RSS](https://www.federalreserve.gov/feeds/feeds.htm) and the latest timestamped [FRED series page](https://fred.stlouisfed.org/series/DGS10) for a short reference frequency, where available. FRED uses the release timestamp for the snapshot and GDELT uses first-seen time. These are provider timestamps, without historical revision guarantees.
+   - **Public feeds.** Fixed HTTPS origins, no keys or redirects, global-address validation, pinned TLS, robots checks, 512 KiB cap, three-second requests and a ten-second soft search budget. DNS and blocked system calls may overrun it. Feed failures degrade independently. No linked documents are fetched. Use `--disable-public-feeds` to opt out. Market searches use separate clients and `--disable-markets`. Quotes require a dated provider update in the same window before criteria matching. A provider update is a proxy for quote time.
    - **Lens 2 (Outside View):** Generates an independent reference-class and counter-evidence summary. OpenRouter web search plugins/tools are **disabled by default** (`allow_online_search=False`) until account-level Exa exclusion is confirmed, and a pre-serialization recursive allowlist validator blocks any `exa` token or protected-field override across `model`, `plugins`, `tools`, and `extra_body`.
    - **Anti-Blind-CP Compliance Guard:** Independent briefings are built and timestamped *before* any optional public prediction-market lookup (Polymarket Gamma API & Kalshi Trade API v2, using bounded streaming reads and no redirects). Every external market candidate must pass the **Resolution-Criteria Diff Gate** (`evaluate_resolution_criteria_diff`), which requires valid close timestamps on both sides and rejects close-date divergence (`> 7d`), target-year mismatch, negation polarity flips, numeric threshold mismatch, resolution-scope conflicts (e.g., intraday touch vs. closing price, popular vs. electoral vote, announced vs. enacted), and entity substitutions. Raw Metaculus Community Predictions are never copied.
 
@@ -20,14 +21,14 @@ The bot synthesizes three complementary forecasting components across all four F
    - Uses a structured JSON prompt paired with a local schema & per-model quality validator requiring `base_rate_summary`, `key_drivers`, a substantive **Red-Team Premortem**, and valid per-model probabilities/quantiles (rejecting duplicate or crossed quantiles before aggregation).
    - **Graceful `429` Degradation:** If a provider hits rate limits, the committee automatically continues with surviving frontier families.
    - **Fail-Closed Budget Guard:** Queries `GET /api/v1/key` (`limit_remaining`) before every LLM/search POST (including retries), rejects `None`, non-numeric, `NaN`, `Inf`, `<= 0`, or unset `min_credits_usd`, tracks cumulative client-side estimated spend reservations against `limit_remaining - min_credits_usd` plus per-question spend caps, and propagates any mid-run balance-API error (e.g., HTTP `503`) as an immediate run-aborting halt (`budget_halted=true`, `errors>=1`, non-zero exit). Because reservations are client-side conservative estimates rather than server-side escrow, verify a dedicated donated OpenRouter key/allowance before any live run.
-   - **Principled Aggregation (No Code Extremization):**
-     - *Binary:* Plain arithmetic mean across models, optional damped post-independent blend with Diff-Gate-verified public markets (strictly capped at `<= 20%` weight with explicit divergence note), chronological UTC Platt scaling hook (`PlattModel`), and `[0.02, 0.98]` clamping.
-     - *Multiple Choice:* Plain arithmetic mean per option, optional Platt MC hook, floor-first simplex allocation (distinguishing Metaculus server active bounds `[0.001, 0.999]` from the bot's `0.005` target floor), and post-rounding verification summing to `1.0`.
-     - *Continuous (`numeric`, `cdf_size = 201`) & Discrete (`discrete`, `cdf_size = inbound_outcome_count + 1`):* Synthesizes each model's quantiles via a **Fat-Tail CDF** (`95%` Fritsch-Carlson monotone PCHIP + `5%` Student-$t$ $\nu=4$ protective tail), averages in CDF space, and projects through a server-exact `standardize_cdf()` using NumPy-exact float64 `np_round` parity matching Metaculus's 10-decimal CDF rounding, 9-decimal diff/floor rounding (`np_round(0.01 / M, 9)`), and `40 / M` cap with zero tolerance slack. All JSON payloads serialize with `allow_nan=False`.
+   - **Aggregation and calibration**
+     - *Binary.* Each family contributes one average logit across distinct probabilities. For three or more families the pool trims both ends, with up to 10% extremization for moderate agreement. Disagreement, low diversity and extreme odds raise the temperature. Two surviving families use a linear pool with soft tail shrinkage. Optional prior-only Platt calibration precedes the independently verified market blend (at most 20%). The final clamp is [0.02, 0.98].
+     - *Multiple choice.* Apply the same pool per label, optionally apply a shared inverse temperature from a supplied model, then allocate a floor of 0.005 where feasible and normalize on the simplex. The server minimum is 0.001.
+     - *Numeric and discrete.* Mix monotone PCHIP with Gaussian and Student-t kernels, average CDFs and project onto a billionth-step grid. After 10-decimal CDF and 9-decimal step rounding, every step must satisfy the server floor and `40 / M` cap. For each reachable outcome, reserve at least 14% of its baseline mass, including each open tail. Thus the local baseline score is at least `50 ln(0.14) ≈ -98.31`. A peer score depends on other forecasts and has no such guarantee.
 
 3. **Zero-HITL Autonomous Runner, Two-Phase Idempotency Ledger & Blind Telemetry Firewall (`src/futureeval/bot_runner.py`)**
    - **Blind Telemetry Firewall:** The bot process writes **only** a strict allowlisted JSON aggregate summary line to stdout (`attempted`, `submitted`, `skipped_duplicate`, `http_200`, `errors`, `credits_remaining`, `budget_halted`, `mode`, `tournament`, `finished_at_utc`) or a fixed opaque error code (`ERR_INVALID_CONFIG` / `ERR_RUNTIME_FAILURE`, including for invalid CLI arguments with zero stderr output). Probabilities, CDF arrays, reasoning text, question titles, option names, raw URLs, and response bodies are never emitted by the bot. *(Note: CI platform runner metadata outside bot stdout is governed by GitHub Actions.)*
-   - **Two-Phase Idempotency Ledger (`ForecastLedger`, Best-Effort Cache in CI):** Persists keyed HMAC-SHA256 hashed question/post/tournament identifiers (using `LEDGER_HMAC_KEY`, falling back to `METACULUS_TOKEN`, or a non-secret namespace with a `RuntimeWarning` if neither is set; zero plaintext IDs, probabilities, or text persisted) in local SQLite or JSON. Persists `forecast_posted` immediately after HTTP `201` forecast receipt and **before** posting the private comment. On re-run (when the prior ledger survives), pending `forecast_posted` recoveries are prioritized before fresh candidates (per question type in `bot-testing-area`) and checked before skipping populated `my_forecasts`; recovery verifies authenticated server `my_forecasts.latest`, paginates all `GET /api/comments/` pages (halting all remaining writes in the run with an error on HTTP `404`/non-`200`, page-cap truncation, or an ambiguous existing attachment on the same post rather than blindly posting), and posts a neutral recovery comment (`included_forecast=True`, without re-posting the forecast or original rationale) only when confirmed absent. Optional atomic submission (`POST /api/questions/bulk-forecast-comment/`) is also supported. **Persistence limitation:** GitHub Actions `actions/cache` is **best-effort only** (subject to eviction, branch/fork-PR cache scoping, and no cross-runner single-writer lock); private durable storage and multi-runner mutual exclusion are not built in and require an external private persistent store.
+   - **Single-writer ledger.** HMAC-SHA256 masks question, post and tournament identifiers. No forecasts or rationales are stored. The bot reserves the question before posting, persists `forecast_posted` before attempting a private comment and marks `submitted` only after verification. A confirmed empty server lookup can release a rejected reservation. Unresolved reservations and ambiguous submissions block replay. Pending comment recovery runs before fresh work and checks the authenticated forecast and all comment pages. A missing, truncated or ambiguous lookup halts further writes. Only confirmed absence permits a recovery comment with the attached forecast.
    - **Strict Target, Attachment & Soft-Deadline Guardrails:** Defaults to `--mode dry-run` (strictly zero-network with an isolated in-memory ledger; zero API/key calls). Write modes forbid fixture overrides, reject `32977`/`bot-testing-area` in `live-tournament` mode, reject tournament/project ID conflicts, treat missing/`None`/`{}` `my_forecasts` as unknown (refusing to forecast unless verified empty via authenticated per-question lookup), and strictly verify comment HTTP `201` responses against Metaculus's `ForecastSerializer` shape (`is_private is True`, matching `on_post`, non-conflicting author and explicit ID fields when present, and matching `included_forecast` type/values—aligning multiple-choice probability lists by option label when `options` are provided, and checking `start_time` within `1s` when timestamps appear on both attachment and `latest`—within tolerance). `--mode bot-testing-area` is hard-locked to `#32977` / `bot-testing-area` and paginates to target 1 verified submission per question type. Soft wall-clock deadlines (`--timeout-seconds`) are enforced after every pagination page, after committee inference before posting a new forecast, and before final summary (exiting non-zero if exceeded while preserving any already-accepted `forecast_posted` recovery state).
    - **HTTP Transport Hardening:** HTTP redirects are disabled on all authenticated API clients (`MetaculusBotClient`, `OpenRouterClient`, `AskNewsClient`) to prevent `Authorization` header leakage across `302` responses.
 
@@ -39,24 +40,24 @@ The bot synthesizes three complementary forecasting components across all four F
 src/futureeval/
   models.py          # Typed domain models (QuestionSpec, ScalingSpec, MarketQuote, etc.)
   scoring.py         # Metaculus Spot & Time-Averaged Baseline/Peer Score + reverse 1-by-1 payouts
-  cdf.py             # Server-exact standardize_cdf() (201 & discrete M+1) + Student-t PCHIP Fat-Tail CDF
+  cdf.py             # Projected kernel mixture for continuous and discrete outcomes
   calibration.py     # Strict UTC-aware chronological Platt scaling with cold-start & slope guards
   payloads.py        # Server-exact POST /api/questions/forecast/ & private comment builders/validators
   markets.py         # Read-only Polymarket Gamma & Kalshi v2 clients + Resolution-Criteria Diff Gate
-  research.py        # AskNews 48h client, hardened opt-in HTML extractor, DivergentResearchPipeline
+  research.py        # Timestamped news, reference frequencies and market cross-checks
   llm_committee.py   # OpenRouter client (fail-closed budget, recursive Exa block, 429 fallback) & committee
   bot_runner.py      # Zero-HITL AutonomousBotRunner, hashed 2-phase ForecastLedger, BlindTelemetryFirewall
   data_fetch.py      # Resolved-only historical corpus fetcher (blocks open/upcoming queries)
   backtest.py        # Offline chronological backtest & payload contract stress harness
 scripts/
   run_bot.py         # Zero-install CLI wrapper (defaults to --mode dry-run)
-  run_backtest.py    # Optional offline chronological backtest runner (uses local data dir)
+  run_backtest.py    # Synthetic or local historical evaluation
   fetch_historical_data.py # Optional local historical corpus fetcher
   run_market_smoke.py      # Optional read-only Polymarket/Kalshi Diff Gate smoke script
 data/
   README.md          # Upstream data licensing notices & local regeneration instructions (JSONs gitignored)
 tests/
-  test_*.py          # Self-contained pure-stdlib unittest suite (0 external data, 0 in-repo writes)
+  test_*.py          # Synthetic fixtures and temporary local databases
 .github/workflows/
   forecast.yml       # SHA-pinned, explicitly gated GitHub Actions workflow
 ```
@@ -77,26 +78,36 @@ python -I -B -X utf8 -m unittest discover -s tests -v
 python -I -B -X utf8 scripts/run_bot.py --mode dry-run
 ```
 
-### Run Live Smoke Test on Unscored Bot Testing Area (`#32977`)
-Set required environment variables (`METACULUS_TOKEN`, `OPENROUTER_API_KEY`, optional `ASKNEWS_API_KEY`):
+### Reproduce the offline comparison
+
 ```bash
-python -I -B -X utf8 scripts/run_bot.py --mode bot-testing-area --tournament 32977 --max-questions 4
+python -I -B -X utf8 scripts/run_backtest.py --synthetic
 ```
 
-### Run Autonomous Live Tournament Cycle (Zero-HITL Blind Telemetry)
+The two 480-question streams share outcomes and three simulated peers per question. The stress stream injects biased, overconfident model votes and occasional outliers. The control gives each model the underlying probability. All rows count, including cold starts. Positive gains mean lower Brier and natural-log loss or higher spot peer score. Peer gains are 100 times log-loss gains against fixed peers. This simulation measures specific failure modes and cannot establish tournament performance. Use `--seed` to vary the default seed (2027).
+
+### Private operation on one host
+
+1. Provision an owner-only directory on persistent local storage outside the checkout. Use mode 0700 on POSIX or a private ACL on Windows. Keep the SQLite file, WAL, shared-memory file and lock together. Exclude the directory from syncing, Actions caches, artifacts and logs. [SQLite WAL](https://www.sqlite.org/wal.html) requires a single host. The ledger is pseudonymous, without encryption at rest.
+2. Set a stable, dedicated random `LEDGER_HMAC_KEY` in the private runtime. For a **new** account history only, initialize once offline. Use distinct absolute paths for smoke and live. Reinitialization, missing state, a changed key, corruption and unbound legacy databases fail closed. Preserve any previous ledger and reconcile prior submissions before migration. Never substitute an empty file.
+3. Before an authorized write, verify `METACULUS_TOKEN`, the donated `OPENROUTER_API_KEY` and its allowance. `ASKNEWS_API_KEY` is optional. The following shell examples assume the paths and tournament have been configured.
+
 ```bash
-python -I -B -X utf8 scripts/run_bot.py --mode live-tournament --tournament <TOURNAMENT_ID_OR_SLUG> --min-credits 5.0
+python -I -B -X utf8 scripts/run_bot.py --init-ledger --ledger-path "$SMOKE_LEDGER_PATH"
+python -I -B -X utf8 scripts/run_bot.py --init-ledger --ledger-path "$LIVE_LEDGER_PATH"
+python -I -B -X utf8 scripts/run_bot.py --mode bot-testing-area --tournament 32977 --max-questions 4 --ledger-path "$SMOKE_LEDGER_PATH"
+python -I -B -X utf8 scripts/run_bot.py --mode live-tournament --tournament "$TARGET_TOURNAMENT" --min-credits 5.0 --ledger-path "$LIVE_LEDGER_PATH"
 ```
 
----
+The CLI requires SQLite WAL with full synchronization. An exclusive sibling `.lock` covers the entire run, including budget and network checks. A competing writer exits before network access. An abrupt crash can leave a lock. Stop scheduling, confirm no writer remains, preserve the database and sidecars, reconcile receipts privately and only then remove the stale lock. Never use a timeout to steal ownership. A machine loss requires recovery from a trusted backup and reconciliation. Do not run the same account from independent directories or machines.
 
-## 4. GitHub Actions Automation
+Optional `--calibration-history` accepts a private JSON array outside the checkout, up to 2 MB. Supply only authorized frozen rows with unique opaque `id`, explicit zoned `freeze_datetime` and `resolution_date`, independent pre-market `raw_prob` and binary `outcome`. Resolution means when the label became available. At least 80 examples must have resolved strictly before question opening. The fit uses an identity-centered L2 penalty of 4. The two-parameter fit is used only if its total training log-loss reduction exceeds `ln(n)` nats, a BIC-style complexity penalty. Missing history or inadequate support leaves the default temperature-adjusted pool in place. The bot never trains on the synthetic benchmark automatically.
 
-The workflow in `.github/workflows/forecast.yml` pins all actions to immutable 40-character commit SHAs and separates execution into three strictly gated jobs:
+## 4. GitHub Actions
 
-1. **`dry_run` (`workflow_dispatch`, `mode=dry-run`):** Runs the self-contained test suite and offline zero-network dry-run with **zero secrets** passed to the job.
-2. **`smoke_test` (`workflow_dispatch`, `mode=bot-testing-area`):** Requires `github.ref == 'refs/heads/main'` PLUS a first-step exact case-sensitive shell gate (`[ "$GITHUB_REF" = "refs/heads/main" ]`) executed **before** checkout, cache restore, or any secret exposure, repository variable `ENABLE_SMOKE_BOT=true`, and explicit `tournament_id` equal to `32977` or `bot-testing-area`. Bot secrets (`METACULUS_TOKEN`, `OPENROUTER_API_KEY`, optional `ASKNEWS_API_KEY`/`LEDGER_HMAC_KEY`) are scoped strictly to the bot execution step after those gates (also restrict the `smoke-testing` GitHub Environment deployment branches to exact `main` in repository settings).
-3. **`live_forecast` (`schedule` or `workflow_dispatch`, `mode=live-tournament`):** Requires `github.ref == 'refs/heads/main'` PLUS the same first-step exact case-sensitive `[ "$GITHUB_REF" = "refs/heads/main" ]` gate before checkout, cache restore, or secret exposure, repository variable `ENABLE_LIVE_BOT=true`, `vars.TARGET_TOURNAMENT` non-empty and not `32977`/`bot-testing-area`, and (on `workflow_dispatch`) exact `inputs.tournament_id == vars.TARGET_TOURNAMENT`. Bot secrets are scoped strictly to the bot execution step after those gates (also restrict the `live-tournament` GitHub Environment deployment branches to exact `main`). Actions cache keys include `github.run_attempt` and are **best-effort only** (no private durable persistence or single-writer lock).
+The manual `dry_run` uses a hosted runner with no bot secrets. Both write jobs require a private repository, one dedicated persistent Linux runner labeled `futureeval-private`, and pre-initialized private paths in `SMOKE_LEDGER_PATH` and `LIVE_LEDGER_PATH`. Do not attach the runner to a public repository or allow untrusted workflows to use it. No job saves or restores state through Actions caches or artifacts. Retire any historical shared caches separately.
+
+Both jobs require `github.ref == 'refs/heads/main'` and a first-step case-sensitive shell check before checkout or secrets. Restrict the `smoke-testing` and `live-tournament` environments to exact `main` and use environment secrets. Smoke requires `ENABLE_SMOKE_BOT=true` and a manual testing-area target. Live requires `ENABLE_LIVE_BOT=true`, a non-testing `TARGET_TOURNAMENT`, and a matching manual input or the scheduled event. Leave write flags off until private provisioning and preflight are complete.
 
 ---
 

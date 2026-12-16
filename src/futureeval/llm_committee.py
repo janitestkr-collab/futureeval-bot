@@ -9,7 +9,7 @@ Provides:
 2. Structured JSON + Mandatory Red-Team Premortem parser with per-model quantile & MC validation
    before aggregation.
 3. `MultiModelCommittee`: Runs 2–3 distinct frontier model families (`openai`, `anthropic`, optional
-   `google`) with reversed briefing order, plain-mean aggregation, `[0.02, 0.98]` binary clamping,
+   `google`) with reversed briefing order, family-balanced pooling, `[0.02, 0.98]` binary clamping,
    floor-first MC normalization, chronological Platt hook, post-independent Diff-Gate market blend
    strictly capped at `<= 20%`, and Fat-Tail CDF synthesis with server-exact standardization.
 """
@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
-from futureeval.calibration import PlattModel
+from futureeval.calibration import CalibrationHistory, PlattModel, pool_binary
 from futureeval.cdf import standardize_cdf, synthesize_fat_tail_cdf
 from futureeval.data_fetch import sanitize_env
 from futureeval.models import BudgetExhaustedError, CONTINUOUS_QUESTION_TYPES, QuestionSpec, ScalingSpec
@@ -254,7 +254,7 @@ def validate_openrouter_request_payload(
                         f"OpenRouter plugin[{idx}].max_results must be an int in [1, 10], got {mr!r}"
                     )
             has_native_web_plugin = True
-        # H3: Always recursively scan every nested value inside plugins for any Exa / non-native engine
+        # Always recursively scan every nested value inside plugins for any Exa / non-native engine
         _scan_recursive_for_exa_and_engines(
             plugins,
             path="plugins",
@@ -340,7 +340,7 @@ class OpenRouterClient:
         estimated_max_call_cost_usd: float = 0.25,
         user_agent: str = DEFAULT_USER_AGENT,
         app_title: str = "FutureEval-CleanRoom-Bot",
-        app_referer: str = "https://github.com/needpair/metaculus-futureeval-2027",
+        app_referer: str = "",
     ) -> None:
         sanitize_env()
         self.api_key = (api_key if api_key is not None else os.environ.get("OPENROUTER_API_KEY", "")).strip()
@@ -395,9 +395,10 @@ class OpenRouterClient:
             "Authorization": f"Bearer {self.api_key}",
             "Accept": "application/json",
             "User-Agent": self.user_agent,
-            "HTTP-Referer": self.app_referer,
             "X-Title": self.app_title,
         }
+        if self.app_referer:
+            hdrs["HTTP-Referer"] = self.app_referer
         if content_json:
             hdrs["Content-Type"] = "application/json"
         return hdrs
@@ -466,7 +467,7 @@ class OpenRouterClient:
         try:
             key_status = self.get_key_status()
         except Exception as exc:
-            # C2: Balance-API failures MUST propagate as run-aborting BudgetExhaustedError (never swallowed)
+            # Balance-API failures MUST propagate as run-aborting BudgetExhaustedError (never swallowed)
             raise BudgetExhaustedError(
                 None,
                 required_total,
@@ -874,6 +875,7 @@ class MultiModelCommittee:
         *,
         models: Sequence[CommitteeModelSpec] = DEFAULT_COMMITTEE_MODELS,
         platt_model: PlattModel | None = None,
+        history: CalibrationHistory | None = None,
         min_successful_models: int = 1,
         binary_clamp: tuple[float, float] = (BINARY_CLAMP_LOW, BINARY_CLAMP_HIGH),
         mc_floor: float = MC_FLOOR_PROB,
@@ -891,6 +893,9 @@ class MultiModelCommittee:
             )
         self.client = openrouter_client
         self.models = tuple(models)
+        if history is not None and platt_model is not None:
+            raise ValueError("Choose either frozen history or a pre-fitted model")
+        self.history = history
         self.platt_model = platt_model or PlattModel(
             clamp_low=binary_clamp[0],
             clamp_high=binary_clamp[1],
@@ -970,9 +975,10 @@ class MultiModelCommittee:
         degraded: list[str],
         warnings: list[str],
     ) -> CommitteeForecastResult:
-        raw_probs = [f.probability_yes for f in forecasts if f.probability_yes is not None]
-        independent_mean = sum(raw_probs) / len(raw_probs)
-
+        raw_pool = pool_binary([(f.family, f.probability_yes) for f in forecasts
+                                if f.probability_yes is not None])
+        model = self.history.before(question.open_time) if self.history is not None else self.platt_model
+        independent_mean = model.predict_binary(raw_pool)
         blended = independent_mean
         market_blended = False
         divergence_note = ""
@@ -986,13 +992,12 @@ class MultiModelCommittee:
             divergence_note = (
                 f"Post-independent legal market cross-check ({top_mkt.quote.venue} "
                 f"{top_mkt.quote.market_id}, diff_conf={top_mkt.diff.confidence_score:.2f}): "
-                f"independent committee mean={independent_mean:.3f} vs market={mkt_p:.3f} "
+                f"independent committee pool={independent_mean:.3f} vs market={mkt_p:.3f} "
                 f"(delta={delta:+.3f}); applied damped weight={weight:.2f}."
             )
 
-        platt_applied = not self.platt_model.is_identity_fallback
-        calibrated = self.platt_model.predict_binary(blended, apply_clamp=True)
-        final_p = round(min(max(calibrated, self.binary_clamp[0]), self.binary_clamp[1]), 6)
+        platt_applied = not model.is_identity_fallback
+        final_p = round(min(max(blended, self.binary_clamp[0]), self.binary_clamp[1]), 6)
 
         reasoning = self._format_private_reasoning(
             question, forecasts, degraded, divergence_note, platt_applied
@@ -1003,7 +1008,7 @@ class MultiModelCommittee:
             models_degraded=tuple(degraded),
             individual_forecasts=tuple(forecasts),
             probability_yes=final_p,
-            independent_raw_binary=round(independent_mean, 6),
+            independent_raw_binary=round(raw_pool, 6),
             market_blended=market_blended,
             market_divergence_note=divergence_note,
             platt_applied=platt_applied,
@@ -1020,14 +1025,15 @@ class MultiModelCommittee:
         degraded: list[str],
         warnings: list[str],
     ) -> CommitteeForecastResult:
-        mean_probs: dict[str, float] = {}
-        for opt in question.options:
-            vals = [f.probabilities_mc[opt] for f in forecasts if f.probabilities_mc is not None]
-            mean_probs[opt] = sum(vals) / len(vals)
+        pooled = {
+            opt: pool_binary([(f.family, f.probabilities_mc[opt]) for f in forecasts
+                              if f.probabilities_mc is not None])
+            for opt in question.options
+        }
 
         platt_applied = not self.platt_model.is_identity_fallback
         eff_floor = max(MC_SERVER_MIN_PROB, min(self.mc_floor, 1.0 / len(question.options)))
-        final_probs = self.platt_model.predict_mc(mean_probs, question.options, min_prob=eff_floor)
+        final_probs = self.platt_model.predict_mc(pooled, question.options, min_prob=eff_floor)
 
         top_items = sorted(final_probs.items(), key=lambda kv: kv[1], reverse=True)
         disp = ", ".join(f"{opt}: {p * 100.0:.1f}%" for opt, p in top_items)
@@ -1079,6 +1085,7 @@ class MultiModelCommittee:
             open_lower_bound=sc.open_lower_bound,
             open_upper_bound=sc.open_upper_bound,
             expected_cdf_size=cdf_len,
+            protect_support=True,
         )
 
         def _cdf_quantile(target_p: float) -> float:

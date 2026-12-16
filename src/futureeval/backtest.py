@@ -5,7 +5,7 @@ Evaluates:
    - Both raw well-calibrated crowd/market probabilities (zero-harm test) AND
      realistic overconfident/biased LLM-like streams.
 2. Track 2 — Continuous & Discrete Fat-Tail CDF Backtest (strict UTC per-series observable history,
-   comparing Uniform vs Naive Quantile vs 95% PCHIP + 5% Student-t Fat-Tail CDF, with explicit
+   comparing Uniform vs Naive Quantile vs protected kernel mixture, with explicit
    disclosure of any filtered extreme relative moves).
 3. Track 3 — Full 4-Type Metaculus API Payload & Server-Exact `_standardize_cdf()` Stress Verification.
 """
@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import datetime
+import random
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from futureeval.calibration import chronological_platt_walkforward, logit, parse_utc_timestamp, sigmoid
+from futureeval.calibration import chronological_platt_walkforward, logit, parse_utc_timestamp, pool_binary, sigmoid
 from futureeval.cdf import (
     synthesize_fat_tail_cdf,
     synthesize_naive_quantile_cdf,
@@ -33,6 +34,7 @@ from futureeval.scoring import (
     resolution_to_bucket_index,
     score_baseline_spot,
     score_peer_spot,
+    score_peer_spot_against_peers,
 )
 
 
@@ -113,6 +115,82 @@ def _evaluate_binary_stream(
         ),
     }
     return summary
+
+
+def synthetic_committee_records(*, control: bool = False, seed: int = 2027) -> list[dict[str, Any]]:
+    """Paired binary stress/control with delayed resolution and independent RNG streams.
+
+    Each batch has one latent probability per stratum. Outcomes never enter
+    the vote generator, competing peers or the historical training features.
+    """
+    forecasts = random.Random(seed)
+    labels = random.Random(seed + 1)
+    records = []
+    for day in range(40):
+        freeze = datetime(2025, 1, 1, tzinfo=timezone.utc) + timedelta(days=day)
+        for j in range(12):
+            truth = (j + .5) / 12
+            z = logit(truth)
+            noise = [forecasts.gauss(0, .45) for _ in range(3)]
+            rogue = forecasts.randrange(12) == 0
+            votes = [sigmoid(1.85 * z + .55 + err) for err in noise]
+            if rogue:
+                votes[2] = sigmoid(-3 * z)
+            if control:
+                votes = [truth] * 3
+            records.append({
+                "id": f"{day:02d}-{j:02d}",
+                "freeze_datetime": freeze.isoformat(),
+                "resolution_date": (freeze + timedelta(days=1 + j % 4)).isoformat(),
+                "votes": list(zip(("a", "b", "c"), votes)),
+                "peers": [sigmoid(z + forecasts.gauss(0, .65)) for _ in range(3)],
+                "outcome": int(labels.random() < truth),
+            })
+    return records
+
+
+def committee_walkforward(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One frozen committee per question. Reject duplicate or malformed labels."""
+    by_id = {}
+    for r in records:
+        if not r["id"] or r["id"] in by_id or r["outcome"] not in (0, 1):
+            raise ValueError("Invalid committee record")
+        by_id[r["id"]] = {**r, "raw_prob": pool_binary(r["votes"])}
+    walk = chronological_platt_walkforward(list(by_id.values()), min_samples=80, l2_prior_strength=4.,
+                                           require_bic_gain=True)
+    for row in walk:
+        source = by_id[row["id"]]
+        row["mean"] = min(.98, max(.02, _mean([p for _, p in source["votes"]])))
+        row["peers"] = source["peers"]
+    return walk
+
+
+def _paired_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Use the same three simulated opponents for every arm, including cold starts."""
+    out = {"n": len(rows), "platt_active": sum(r["used_platt"] for r in rows)}
+    for method, key in (("mean", "mean"), ("uncalibrated", "clamped_prob"), ("platt", "platt_prob")):
+        briers, losses, peer_scores = [], [], []
+        for row in rows:
+            p, y = round(row[key], 6), row["outcome"]
+            briers.append(brier_score_binary(p, y))
+            losses.append(log_loss_binary(p, y))
+            peer_scores.append(score_peer_spot_against_peers(
+                binary_prob_to_pmf(p), [binary_prob_to_pmf(q) for q in row["peers"]], y, "binary"))
+        out[method] = {"brier": _mean(briers), "log_loss": _mean(losses), "peer": _mean(peer_scores)}
+    for baseline in ("mean", "uncalibrated"):
+        out["gain_vs_" + baseline] = {
+            k: (out["platt"][k] - out[baseline][k]) * (1 if k == "peer" else -1)
+            for k in out["platt"]
+        }
+    return out
+
+
+def run_synthetic_benchmark(seed: int = 2027) -> dict[str, Any]:
+    """Offline diagnostic only. Never write or load real question data or fitted parameters."""
+    return {
+        label: _paired_metrics(committee_walkforward(synthetic_committee_records(control=control, seed=seed)))
+        for label, control in (("overconfident", False), ("calibrated_control", True))
+    }
 
 
 def run_binary_platt_backtest(
@@ -373,6 +451,8 @@ def run_continuous_cdf_backtest(
         except ValueError:
             excluded_missing_timestamps += 1
             continue
+        if res_utc < freeze_utc:
+            raise ValueError("Resolution precedes forecast freeze")
         fv = float(r["freeze_value"])
         rv = float(r["resolved_value"])
         if abs(fv) < 1e-6 or not math.isfinite(fv) or not math.isfinite(rv):

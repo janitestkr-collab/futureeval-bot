@@ -76,8 +76,8 @@ def _independent_server_cdf_check(
 
 
 class TestCDFAndPayloads(unittest.TestCase):
-    def test_h4_full_456_case_server_exact_cdf_parity(self) -> None:
-        """H4 regression: 0/456 mismatches across all 38 M x 4 bound combos x 3 profiles."""
+    def test_full_456_case_server_exact_cdf_parity(self) -> None:
+        """0/456 mismatches across all 38 M x 4 bound combos x 3 profiles."""
         self.assertEqual(len(ALL_38_INBOUND_COUNTS), 38)
         checked = 0
         for inbound in ALL_38_INBOUND_COUNTS:
@@ -106,8 +106,8 @@ class TestCDFAndPayloads(unittest.TestCase):
                         checked += 1
         self.assertEqual(checked, 456)
 
-    def test_h4_38_case_numpy_exact_half_ulp_below_floor_boundary_probe(self) -> None:
-        """H4 regression: 0/38 mismatches vs NumPy-exact np_round on closed-bound 0.5e-9-below-floor probe."""
+    def test_38_case_numpy_exact_half_ulp_below_floor_boundary_probe(self) -> None:
+        """0/38 mismatches vs NumPy-exact np_round on closed-bound 0.5e-9-below-floor probe."""
         # Explicit M=11 witness: 0.0009090905 rounds to 0.000909090 under np.round (REJECT), not 0.000909091
         self.assertEqual(np_round(0.0009090905, 9), 0.000909090)
 
@@ -153,7 +153,7 @@ class TestCDFAndPayloads(unittest.TestCase):
         with self.assertRaises(ValueError):
             standardize_cdf([0.0, float("inf"), 1.0], False, False)
 
-    def test_h4_validator_rejects_nan_inf_out_of_range_mc_and_mixed_fields(self) -> None:
+    def test_validator_rejects_nan_inf_out_of_range_mc_and_mixed_fields(self) -> None:
         q_mc = QuestionSpec(102, 202, "multiple_choice", "Which option?", options=("A", "B"))
         # Out-of-range MC (0.0001 / 0.9999) rejected
         with self.assertRaises(ValueError):
@@ -202,7 +202,7 @@ class TestCDFAndPayloads(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_forecast_payload([{"question": 105, "continuous_cdf": bad_cdf}], q_num)
 
-    def test_m6_mc_floor_first_100_option_spike_and_200_option_uniform(self) -> None:
+    def test_mc_floor_first_100_option_spike_and_200_option_uniform(self) -> None:
         # 100 options concentrated on 1 option -> min must be >= 0.005 (never 0.004999) and sum == 1.0
         opts_100 = [f"opt_{i}" for i in range(100)]
         raw_100 = {opt: (1.0 if i == 0 else 0.0) for i, opt in enumerate(opts_100)}

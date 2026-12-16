@@ -34,7 +34,7 @@ def _make_briefing(qid: int) -> EvidenceBriefing:
 
 
 class TestLLMCommittee(unittest.TestCase):
-    def test_h3_recursive_exa_block_override_protection_and_default_web_off(self) -> None:
+    def test_recursive_exa_block_override_protection_and_default_web_off(self) -> None:
         # Direct Exa & nested tools[].parameters.engine="exa" & unprotected overrides MUST all fail
         with self.assertRaises(ValueError):
             assert_no_exa_in_request("openai/gpt-5.2", plugins=[{"id": "web", "engine": "exa"}])
@@ -69,7 +69,7 @@ class TestLLMCommittee(unittest.TestCase):
                 )
             return 404, b"{}", {}
 
-        # H3: Default OpenRouterClient disables web search until account Exa-exclusion is verified
+        # Default OpenRouterClient disables web search until account Exa-exclusion is verified
         default_client = OpenRouterClient(api_key="or-key", transport=mock_transport, sleep_fn=lambda _: None)
         self.assertFalse(default_client.allow_online_search)
         with self.assertRaises(ValueError):
@@ -108,7 +108,7 @@ class TestLLMCommittee(unittest.TestCase):
         self.assertEqual(captured_bodies[0]["plugins"][0]["id"], "web")
         self.assertEqual(captured_bodies[0]["plugins"][0]["engine"], "native")
 
-        # H3 regression: nested engine='exa' inside plugins[].max_results, bool max_results, or out-of-range blocked!
+        # nested engine='exa' inside plugins[].max_results, bool max_results, or out-of-range blocked!
         with self.assertRaises(ValueError):
             opted_in.chat_completion(
                 "google/gemini-2.5-pro",
@@ -137,7 +137,7 @@ class TestLLMCommittee(unittest.TestCase):
                 )
         self.assertEqual(len(captured_bodies), 1)
 
-    def test_c2_openrouter_budget_guard_fails_closed_on_unknown_nan_inf_zero_and_reservation(self) -> None:
+    def test_openrouter_budget_guard_fails_closed_on_unknown_nan_inf_zero_and_reservation(self) -> None:
         bad_balances: list[object] = [None, "", "not-a-number", "NaN", "Infinity", "-Infinity", 0.0, -2.5, True]
         for raw_val in bad_balances:
             def _make_transport(v):
@@ -168,7 +168,7 @@ class TestLLMCommittee(unittest.TestCase):
         with self.assertRaises(BudgetExhaustedError):
             tight_client.chat_completion("openai/gpt-5.2", [{"role": "user", "content": "hi"}])
 
-        # C2 regression: explicit min_credits_usd=None MUST be rejected (0 POSTs)
+        # explicit min_credits_usd=None MUST be rejected (0 POSTs)
         post_count = 0
 
         def _count_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float):
@@ -183,7 +183,7 @@ class TestLLMCommittee(unittest.TestCase):
             none_client.chat_completion("openai/gpt-5.2", [{"role": "user", "content": "hi"}], min_credits_usd=None)
         self.assertEqual(post_count, 0)
 
-        # C2 regression: cumulative spend reservation against (limit_remaining - min_credits) when /key lags!
+        # cumulative spend reservation against (limit_remaining - min_credits) when /key lags!
         # Remaining=5.25, min=5.0, est=0.25 -> 1st billable HTTP 200 succeeds, 2nd call halts (effective 5.00 < 5.25)
         cum_client = OpenRouterClient(
             api_key="or-key",
@@ -197,7 +197,7 @@ class TestLLMCommittee(unittest.TestCase):
             cum_client.chat_completion("openai/gpt-5.2", [{"role": "user", "content": "c2"}])
         self.assertEqual(post_count, 1)
 
-        # C2 regression: unbilled HTTP 429 releases reservation so 5.25 allows GET->POST retry; 5.26 halts before POST
+        # unbilled HTTP 429 releases reservation so 5.25 allows GET->POST retry; 5.26 halts before POST
         retry_events: list[str] = []
 
         def _retry_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float):
@@ -220,7 +220,7 @@ class TestLLMCommittee(unittest.TestCase):
         self.assertEqual(retry_client.chat_completion("openai/gpt-5.2", [{"role": "user", "content": "r"}]), "recovered")
         self.assertEqual(retry_events, ["GET", "POST", "GET", "POST"])
 
-    def test_l2_market_weight_capped_at_20_percent(self) -> None:
+    def test_market_weight_capped_at_20_percent(self) -> None:
         client = OpenRouterClient(api_key="or-key", transport=lambda *a: (200, b"{}", {}))
         with self.assertRaises(ValueError):
             MultiModelCommittee(client, max_market_weight=0.25)
@@ -281,7 +281,7 @@ class TestLLMCommittee(unittest.TestCase):
         self.assertTrue(res_platt.platt_applied)
         self.assertAlmostEqual(res_platt.probability_yes or 0.0, fitted_platt.predict_binary(0.50), places=6)
 
-    def test_m6_duplicate_quantiles_rejected_per_model_so_committee_still_succeeds(self) -> None:
+    def test_duplicate_quantiles_rejected_per_model_so_committee_still_succeeds(self) -> None:
         def mock_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float):
             if url.endswith("/key"):
                 return 200, json.dumps({"data": {"limit": 100.0, "limit_remaining": 50.0}}).encode("utf-8"), {}
@@ -327,7 +327,7 @@ class TestLLMCommittee(unittest.TestCase):
         assert res.continuous_cdf is not None
         self.assertEqual(len(res.continuous_cdf), 201)
 
-        # M6 regression: duplicate JSON key {"p50":999,"p50":78} MUST be rejected before dict construction!
+        # duplicate JSON key {"p50":999,"p50":78} MUST be rejected before dict construction!
         from futureeval.llm_committee import parse_committee_member_response
 
         dup_key_raw = (

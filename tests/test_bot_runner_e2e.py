@@ -1,4 +1,4 @@
-"""Comprehensive Mock-Transport E2E & Regression Tests (C1, C2, H2, M1, M2, Blind Firewall)."""
+"""Comprehensive Mock-Transport E2E & Regression Tests (Blind Firewall)."""
 from __future__ import annotations
 
 import io
@@ -459,7 +459,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(len(fc_by_qid[90104]["continuous_cdf"]), 16)
             self.assertEqual(fc_by_qid[90104]["continuous_cdf"][0], 0.0)
 
-            # C1: SQLite ledger MUST NOT contain plaintext question IDs or post IDs!
+            # SQLite ledger MUST NOT contain plaintext question IDs or post IDs!
             raw_db = ledger_path.read_bytes()
             for qid_str in (b"90101", b"90102", b"90103", b"90104", b"91001", b"91002", b"minibench-sim"):
                 self.assertNotIn(qid_str, raw_db)
@@ -480,7 +480,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(summary_2["skipped_duplicate"], 4)
             self.assertEqual(len(eco.submitted_forecasts), 4)
 
-    def test_c1_two_phase_comment_503_never_duplicates_forecast_and_recovers_comment(self) -> None:
+    def test_two_phase_comment_503_never_duplicates_forecast_and_recovers_comment(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             ledger_path = Path(tmpdir) / "crash.sqlite3"
             single_bin_page = {
@@ -527,14 +527,14 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(len(eco.submitted_forecasts), 1)
             self.assertEqual(len(eco.submitted_comments), 3)
 
-    def test_c1_json_ledger_hashes_ids_and_optional_atomic_endpoint(self) -> None:
+    def test_json_ledger_hashes_ids_and_optional_atomic_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             json_ledger = Path(tmpdir) / "ledger.json"
             eco = _MockEcosystem(credits_sequence=[50.0])
             r1 = self._build_runner(eco, json_ledger, stream=io.StringIO(), use_atomic=True)
             res1 = r1.run()
             self.assertEqual(res1["submitted"], 4)
-            # C1 regression: atomic endpoint counts single HTTP 201 ONCE per question (4, NOT 8!)
+            # atomic endpoint counts single HTTP 201 ONCE per question (4, NOT 8!)
             self.assertEqual(res1["http_200"], 4)
             self.assertEqual(len(eco.atomic_submissions), 4)
 
@@ -542,7 +542,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             for forbidden in ("90101", "90102", "91001", "0.58", "SECRET_PREMORTEM", "continuous_cdf"):
                 self.assertNotIn(forbidden, ledger_text)
 
-    def test_c2_balance_api_error_and_unknown_balance_halt_immediately(self) -> None:
+    def test_balance_api_error_and_unknown_balance_halt_immediately(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             # Key API HTTP 500 -> counts as error AND budget_halted, 0 LLM calls, 0 forecasts
             eco_err = _MockEcosystem(key_status_code=500)
@@ -561,18 +561,18 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(eco_null.openrouter_calls, 0)
             self.assertEqual(len(eco_null.submitted_forecasts), 0)
 
-    def test_h2_ban_override_target_verification_and_paginated_4type_smoke(self) -> None:
+    def test_ban_override_target_verification_and_paginated_4type_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             eco = _MockEcosystem(credits_sequence=[90.0])
             runner = self._build_runner(
                 eco, Path(tmpdir) / "smoke.sqlite3", mode="bot-testing-area", tournament="32977", stream=io.StringIO()
             )
-            # H2: questions_override MUST raise ValueError in write modes
+            # questions_override MUST raise ValueError in write modes
             envs = [OpenQuestionEnvelope.from_api_post(p) for p in _sample_4_type_api_posts()["results"]]
             with self.assertRaises(ValueError):
                 runner.run(questions_override=[e for e in envs if e is not None])
 
-            # H2: Strict target filtering rejects wrong project, resolved status, past close, non-empty my_forecasts
+            # Strict target filtering rejects wrong project, resolved status, past close, non-empty my_forecasts
             good_32977 = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)["results"]
             wrong_project = json.loads(json.dumps(good_32977[0]))
             wrong_project["id"] = 99001
@@ -621,7 +621,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             submitted_qids = {p[0]["question"] for p in eco_smoke.submitted_forecasts}
             self.assertEqual(submitted_qids, {90101, 90102, 90103, 90104})
 
-            # H2: Missing comment attachment (`included_forecast: null`) MUST fail submission!
+            # Missing comment attachment (`included_forecast: null`) MUST fail submission!
             eco_no_attach = _MockEcosystem(
                 credits_sequence=[90.0],
                 posts_pages=[{"next": None, "results": [good_32977[0]]}],
@@ -639,7 +639,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertGreaterEqual(s_no_attach["errors"], 1)
             self.assertFalse(r_no_attach.last_run_complete)
 
-    def test_m1_m2_strict_zero_network_dry_run_and_corrupt_ledger_containment(self) -> None:
+    def test_strict_zero_network_dry_run_and_corrupt_ledger_containment(self) -> None:
         self.assertEqual(build_arg_parser().parse_args([]).mode, "dry-run")
         self.assertEqual(validate_mode_and_tournament("bot-testing-area", None), "32977")
         with self.assertRaises(ValueError):
@@ -650,7 +650,7 @@ class TestBotRunnerE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             prod_ledger = Path(tmpdir) / "prod_ledger.json"
             eco = _MockEcosystem(credits_sequence=[90.0])
-            # M2: Dry-run with fixture makes ZERO OpenRouter/key/Metaculus calls & NEVER writes prod_ledger
+            # Dry-run with fixture makes ZERO OpenRouter/key/Metaculus calls & NEVER writes prod_ledger
             runner = self._build_runner(
                 eco, prod_ledger, mode="dry-run", tournament=None, stream=io.StringIO()
             )
@@ -667,7 +667,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             # Production ledger file stays untouched (0 records written to prod_ledger)
             self.assertEqual(ForecastLedger(prod_ledger, hmac_key="unit-test-hmac-secret").count(), 0)
 
-            # M1: Corrupt JSON ledger caught cleanly inside runner without raw traceback
+            # Corrupt JSON ledger caught cleanly inside runner without raw traceback
             corrupt_path = Path(tmpdir) / "corrupt.json"
             corrupt_path.write_text("{not valid json", encoding="utf-8")
             bad_ledger = ForecastLedger.__new__(ForecastLedger)
@@ -695,7 +695,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(s_corrupt["errors"], 1)
             self.assertFalse(r_corrupt.last_run_complete)
 
-            # M2 + M1 CLI dry-run with env keys set makes 0 network calls and exits 0
+            # CLI dry-run with env keys set makes 0 network calls and exits 0
             with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "fake-key", "METACULUS_TOKEN": "fake-tok"}):
                 buf = io.StringIO()
                 with mock.patch("sys.stdout", buf):
@@ -704,7 +704,7 @@ class TestBotRunnerE2E(unittest.TestCase):
                 parsed_out = json.loads(buf.getvalue().strip())
                 self.assertEqual(set(parsed_out.keys()), BLIND_TELEMETRY_ALLOWED_KEYS)
 
-            # M1: CLI invalid config emits fixed opaque error code (no raw message/traceback)
+            # CLI invalid config emits fixed opaque error code (no raw message/traceback)
             buf_err = io.StringIO()
             with mock.patch("sys.stdout", buf_err):
                 rc_err = bot_main(["--mode", "live-tournament"])
@@ -730,8 +730,8 @@ class TestBotRunnerE2E(unittest.TestCase):
                 q, {"on_post": 2, "text": "Reason", "is_private": True, "included_forecast": False}
             )
 
-    def test_c1_comment_503_recovers_even_when_server_returns_populated_my_forecasts_and_keyed_hmac(self) -> None:
-        """C1 regression: populated server my_forecasts on re-run MUST NOT block forecast_posted comment recovery."""
+    def test_comment_503_recovers_even_when_server_returns_populated_my_forecasts_and_keyed_hmac(self) -> None:
+        """populated server my_forecasts on re-run MUST NOT block forecast_posted comment recovery."""
         import hashlib
         import warnings as _warnings
 
@@ -880,8 +880,8 @@ class TestBotRunnerE2E(unittest.TestCase):
                     self.assertFalse(unkeyed.uses_secret_hmac_key)
                     self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
 
-    def test_c2_mid_run_3rd_and_4th_key_check_503_immediately_aborts_run(self) -> None:
-        """C2 regression: 3rd or 4th mid-run /key 503 MUST NOT be swallowed; aborts entire run with exit!=0."""
+    def test_mid_run_3rd_and_4th_key_check_503_immediately_aborts_run(self) -> None:
+        """3rd or 4th mid-run /key 503 MUST NOT be swallowed; aborts entire run with exit!=0."""
         with tempfile.TemporaryDirectory() as tmpdir:
             for enable_ov in (True, False):
                 for fail_idx in (3, 4):
@@ -901,15 +901,15 @@ class TestBotRunnerE2E(unittest.TestCase):
                     self.assertEqual(summary["submitted"], 0, f"ov={enable_ov} fail_idx={fail_idx} continued submitting!")
                     self.assertFalse(runner.last_run_complete)
 
-    def test_h1_h2_m1_l1_target_conflict_unknown_mf_bad_comment_cli_stderr_and_timeout(self) -> None:
-        """Regressions for H1 live-32977 ban, H2 ID conflicts/unknown my_forecasts/comment response, M1 CLI stderr, L1 timeout."""
-        # H1: live-tournament MUST reject 32977 and bot-testing-area
+    def test_target_conflict_unknown_mf_bad_comment_cli_stderr_and_timeout(self) -> None:
+        """Regressions for live-32977 ban, ID conflicts/unknown my_forecasts/comment response, CLI stderr, timeout."""
+        # live-tournament MUST reject 32977 and bot-testing-area
         with self.assertRaises(ValueError):
             validate_mode_and_tournament("live-tournament", "32977")
         with self.assertRaises(ValueError):
             validate_mode_and_tournament("live-tournament", "bot-testing-area")
 
-        # H2: Reject numeric ID conflict with testing slug, category-only match, and conflicting top-level ID
+        # Reject numeric ID conflict with testing slug, category-only match, and conflicting top-level ID
         base_post = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)["results"][0]
 
         conflict_slug_id = json.loads(json.dumps(base_post))
@@ -936,7 +936,7 @@ class TestBotRunnerE2E(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            # H2: Missing / None / {} my_forecasts refused when per-question lookup cannot confirm empty
+            # Missing / None / {} my_forecasts refused when per-question lookup cannot confirm empty
             for label, mf_val in (("missing", "__OMIT__"), ("null", None), ("empty_dict", {})):
                 p = json.loads(json.dumps(_sample_4_type_api_posts()["results"][0]))
                 if mf_val == "__OMIT__":
@@ -950,7 +950,7 @@ class TestBotRunnerE2E(unittest.TestCase):
                 self.assertGreaterEqual(s_unk["errors"], 1)
                 self.assertFalse(r_unk.last_run_complete)
 
-            # H2: When authenticated per-question lookup confirms latest=None & history=[], forecasting proceeds
+            # When authenticated per-question lookup confirms latest=None & history=[], forecasting proceeds
             p_omitted = json.loads(json.dumps(_sample_4_type_api_posts()["results"][0]))
             p_omitted["question"].pop("my_forecasts", None)
             p_verified = json.loads(json.dumps(_sample_4_type_api_posts()["results"][0]))
@@ -964,7 +964,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(s_ver["submitted"], 1)
             self.assertEqual(s_ver["errors"], 0)
 
-            # H2: Bad comment HTTP 201 responses (missing is_private, wrong on_post, wrong question_id, wrong value/type/author) rejected!
+            # Bad comment HTTP 201 responses (missing is_private, wrong on_post, wrong question_id, wrong value/type/author) rejected!
             bad_comment_responses = (
                 {"id": 10, "on_post": 91001, "included_forecast": {"start_time": 1765600001.0, "forecast_values": [0.42, 0.58]}},  # missing is_private
                 {"id": 11, "on_post": 99999, "is_private": True, "included_forecast": {"start_time": 1765600001.0, "forecast_values": [0.42, 0.58]}},  # wrong on_post
@@ -986,7 +986,7 @@ class TestBotRunnerE2E(unittest.TestCase):
                 self.assertGreaterEqual(s_bad["errors"], 1)
                 self.assertFalse(r_bad.last_run_complete)
 
-            # L1: Wall-clock timeout stopping live run early MUST set last_run_complete=False (non-zero exit)
+            # Wall-clock timeout stopping live run early MUST set last_run_complete=False (non-zero exit)
             eco_to = _MockEcosystem(credits_sequence=[80.0], posts_pages=[single_page])
             r_to = self._build_runner(
                 eco_to, Path(tmpdir) / "timeout.sqlite3", run_timeout_seconds=10.0, stream=io.StringIO()
@@ -995,7 +995,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(s_to["attempted"], 0)
             self.assertFalse(r_to.last_run_complete)
 
-        # M1: Invalid CLI --mode emits ONLY ERR_INVALID_CONFIG on stdout, ZERO bytes on stderr, exit 2
+        # Invalid CLI --mode emits ONLY ERR_INVALID_CONFIG on stdout, ZERO bytes on stderr, exit 2
         buf_out = io.StringIO()
         buf_err = io.StringIO()
         with mock.patch("sys.stdout", buf_out), mock.patch("sys.stderr", buf_err):
@@ -1005,8 +1005,8 @@ class TestBotRunnerE2E(unittest.TestCase):
         self.assertEqual(json.loads(buf_out.getvalue().strip()), {"error_code": "ERR_INVALID_CONFIG"})
         self.assertNotIn("SUPER_SECRET_INVALID_MODE", buf_out.getvalue())
 
-    def test_h2_real_forecast_serializer_no_question_id_4types_and_idempotent_rerun(self) -> None:
-        """H2 regression: real Metaculus ForecastSerializer (NO question_id/question) succeeds on all 4 types & re-run = 0 POSTs."""
+    def test_real_forecast_serializer_no_question_id_4types_and_idempotent_rerun(self) -> None:
+        """real Metaculus ForecastSerializer (NO question_id/question) succeeds on all 4 types & re-run = 0 POSTs."""
         with tempfile.TemporaryDirectory() as tmpdir:
             ledger_path = Path(tmpdir) / "real_fc_ser.sqlite3"
             posts_32977 = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)
@@ -1072,8 +1072,8 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(s3["errors"], 0)
             self.assertTrue(r3.last_run_complete)
 
-    def test_c1_comment_404_truncation_pagination_and_smoke_recovery_priority(self) -> None:
-        """C1 regressions: comment 404/truncation halt (0 duplicate POSTs), multi-page match, and recovery priority over new page-1 question."""
+    def test_comment_404_truncation_pagination_and_smoke_recovery_priority(self) -> None:
+        """comment 404/truncation halt (0 duplicate POSTs), multi-page match, and recovery priority over new page-1 question."""
         with tempfile.TemporaryDirectory() as tmpdir:
             base_posts = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)
             fc_bin = {"start_time": 1765600001.0, "end_time": None, "author_id": 4242, "forecast_values": [0.42, 0.58]}
@@ -1206,8 +1206,8 @@ class TestBotRunnerE2E(unittest.TestCase):
                 "submitted",
             )
 
-    def test_l1_mid_inference_final_page_and_post_forecast_deadline_enforcement(self) -> None:
-        """L1 regressions: clock overshoot mid-inference, on final empty page, or after forecast 201 sets last_run_complete=False & exit 1."""
+    def test_mid_inference_final_page_and_post_forecast_deadline_enforcement(self) -> None:
+        """clock overshoot mid-inference, on final empty page, or after forecast 201 sets last_run_complete=False & exit 1."""
         with tempfile.TemporaryDirectory() as tmpdir:
             single_bin = {"next": None, "results": [_sample_4_type_api_posts()["results"][0]]}
 
@@ -1226,7 +1226,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             with mock.patch("futureeval.bot_runner.time.monotonic", side_effect=lambda: clock_state["t"]):
                 r_inf = self._build_runner(
                     eco_inf,
-                    Path(tmpdir) / "l1_inf.sqlite3",
+                    Path(tmpdir) / "fixture_inf.sqlite3",
                     run_timeout_seconds=30.0,
                     stream=io.StringIO(),
                 )
@@ -1252,7 +1252,7 @@ class TestBotRunnerE2E(unittest.TestCase):
             with mock.patch("futureeval.bot_runner.time.monotonic", side_effect=lambda: clock_cli["t"]):
                 r_empty = self._build_runner(
                     eco_empty,
-                    Path(tmpdir) / "l1_empty.sqlite3",
+                    Path(tmpdir) / "fixture_empty.sqlite3",
                     run_timeout_seconds=30.0,
                     stream=io.StringIO(),
                 )
@@ -1278,8 +1278,11 @@ class TestBotRunnerE2E(unittest.TestCase):
                 mock.patch("futureeval.bot_runner.time.monotonic", side_effect=lambda: clock_cli["t"]),
                 mock.patch("futureeval.bot_runner.urllib_transport", side_effect=eco_empty_cli.transport),
                 mock.patch("futureeval.llm_committee.urllib_transport", side_effect=eco_empty_cli.transport),
+                mock.patch("futureeval.bot_runner.__file__", str(Path(tmpdir) / "app/src/futureeval/bot_runner.py")),
                 mock.patch("sys.stdout", buf_cli),
             ):
+                self.assertEqual(bot_main(["--init-ledger", "--ledger-path",
+                                           str(Path(tmpdir) / "fixture_empty_cli.sqlite3")]), 0)
                 rc_empty = bot_main(
                     [
                         "--mode",
@@ -1287,13 +1290,14 @@ class TestBotRunnerE2E(unittest.TestCase):
                         "--tournament",
                         "minibench-sim",
                         "--ledger-path",
-                        str(Path(tmpdir) / "l1_empty_cli.sqlite3"),
+                        str(Path(tmpdir) / "fixture_empty_cli.sqlite3"),
                         "--timeout-seconds",
                         "30",
                         "--disable-markets",
                     ]
                 )
             self.assertEqual(rc_empty, 1)
+            self.assertEqual(clock_cli["t"], 100.0)
 
             # 3) Clock jumps 0 -> 100s right AFTER forecast POST 201 (before comment POST) -> preserves `forecast_posted` recovery state & exit 1!
             clock_fc = {"t": 0.0}
@@ -1302,7 +1306,7 @@ class TestBotRunnerE2E(unittest.TestCase):
                 if "metaculus.com/api/questions/forecast/" in url and method == "POST":
                     clock_fc["t"] = 100.0
 
-            led_fc = Path(tmpdir) / "l1_fc_pres.sqlite3"
+            led_fc = Path(tmpdir) / "fixture_fc_pres.sqlite3"
             eco_fc = _MockEcosystem(
                 credits_sequence=[80.0],
                 posts_pages=[single_bin],
@@ -1337,8 +1341,8 @@ class TestBotRunnerE2E(unittest.TestCase):
                 "submitted",
             )
 
-    def test_h2_mc_options_permutation_alignment_and_ambiguous_existing_attachment(self) -> None:
-        """H2 regression: align MC probability lists by `options` label and halt on ambiguous existing attachment."""
+    def test_mc_options_permutation_alignment_and_ambiguous_existing_attachment(self) -> None:
+        """align MC probability lists by `options` label and halt on ambiguous existing attachment."""
         mc_only_post = json.loads(json.dumps(_sample_4_type_api_posts()["results"][1]))
         mc_page = {"results": [mc_only_post], "next": None}
 
@@ -1426,11 +1430,11 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(s_bad2["errors"], 1)
             self.assertFalse(r_bad2.last_run_complete)
 
-    def test_c1_two_question_recovery_halts_all_remaining_writes_on_404_or_20page_truncation(self) -> None:
-        """C1 regression: 404 or >20-page comment truncation on Q1 MUST halt all remaining writes (Q2 = 0 POSTs)."""
+    def test_two_question_recovery_halts_all_remaining_writes_on_404_or_20page_truncation(self) -> None:
+        """404 or >20-page comment truncation on Q1 MUST halt all remaining writes (Q2 = 0 POSTs)."""
         with tempfile.TemporaryDirectory() as tmpdir:
             for scenario in ("404", "20pages"):
-                led = Path(tmpdir) / f"c1_halt_{scenario}.sqlite3"
+                led = Path(tmpdir) / f"fixture_halt_{scenario}.sqlite3"
                 # Seed 2 questions with forecast 201 + comment 503 -> both `forecast_posted`
                 two_posts = {
                     "results": json.loads(
