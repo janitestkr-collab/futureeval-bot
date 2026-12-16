@@ -2,7 +2,7 @@
 
 A zero-dependency, pure **Python 3.12 standard library** autonomous forecasting bot built for the **Metaculus FutureEval Bot Tournament Series** (MiniBench & Seasonal FutureEval Main Tournaments).
 
-Licensed under the [MIT License](LICENSE). Third-party historical datasets are excluded from this repository. See [data/README.md](data/README.md) for upstream licenses and optional local regeneration.
+Licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 Daerim Lee (needpair)`). Third-party historical datasets are excluded from this repository. See [data/README.md](data/README.md) for upstream licenses and optional local regeneration.
 
 ---
 
@@ -113,5 +113,6 @@ Both jobs require `github.ref == 'refs/heads/main'` and a first-step case-sensit
 
 ## 5. Changelog
 
+- **v2.0 (Dec 2026):** Added private single-writer SQLite WAL+FULL ledger locking (`--init-ledger`, exclusive `.lock`, no Actions cache/artifacts), keyless time-gated public evidence fallback (GDELT, Wikipedia revisions, Federal Reserve RSS, FRED within `[now - 48h, open)`), diversity-aware family-trimmed log-odds pooling with BIC-gated Platt calibration, projected Gaussian/Student-t CDF `-100` baseline-floor protection, and offline synthetic stress benchmarks (`73/73` offline tests).
 - **v1.1 (Dec 2026):** Hardened two-phase crash-safe idempotency with SHA-256 hashed ledger keys; fail-closed OpenRouter balance & per-call cost reservation; pre-serialization recursive Exa allowlist with web search disabled by default; SSRF/RFC 6598/DNS-pinned/no-redirect transport hardening with primary URL fetch disabled by default; server-exact 10-decimal/9-decimal CDF standardization & payload parity; floor-first MC simplex allocation; strict UTC calibration cutoffs; Metaculus reverse 1-by-1 payout algorithm; SHA-pinned explicitly gated Actions workflow; and clean separation of third-party datasets from MIT source.
 - **v1.0 (Dec 2026):** Initial pure-stdlib forecasting core, multi-model committee with Red-Team Premortem, Fat-Tail CDF synthesizer, Resolution-Criteria Diff Gate, and Blind Telemetry Firewall.
