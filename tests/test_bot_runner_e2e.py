@@ -1602,6 +1602,128 @@ class TestBotRunnerE2E(unittest.TestCase):
             # outside_view_fn ran ONLY on VALID_WINDOW questions (90202, 90104), skipped on NO_WINDOW (90103)
             self.assertEqual(ov_qids, [90202, 90104])
 
+    def test_advancing_clock_refreshes_write_eligibility_on_page_receipt_and_pre_post(self) -> None:
+        """Write eligibility uses fresh clock at page receipt, selection, and pre-POST, separate from run-start window."""
+        from datetime import datetime, timezone
+
+        # 1) Smoke #32977: page arrives after 90101 closes (both scheduled and actual_close_time) -> skip 90101, pick 90201 (4/4)
+        for close_field in ("scheduled_close_time", "actual_close_time"):
+            clock = {"now": datetime(2026, 5, 5, 13, 0, 0, tzinfo=timezone.utc)}
+            base_4 = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)["results"]
+            for p in base_4:
+                p["question"]["open_time"] = "2026-05-05T11:00:00Z"
+                p["question"]["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["question"]["actual_close_time"] = None
+                p["actual_close_time"] = None
+
+            p_exp = json.loads(json.dumps(base_4[0]))
+            p_exp["question"][close_field] = "2026-05-05T13:00:01Z"
+            p_exp[close_field] = "2026-05-05T13:00:01Z"
+
+            p_alt = json.loads(json.dumps(base_4[0]))
+            p_alt["id"] = 92001
+            p_alt["question"]["id"] = 90201
+            p_alt["question"]["post_id"] = 92001
+            page = {"next": None, "results": [p_exp, p_alt, base_4[1], base_4[2], base_4[3]]}
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ledger_path = Path(tmpdir) / f"smoke_{close_field}.sqlite3"
+                eco = _MockEcosystem(credits_sequence=[90.0], posts_pages=[page])
+
+                def advancing_mc_transport(method, url, headers, body, timeout):
+                    if "/posts/?" in url:
+                        clock["now"] = datetime(2026, 5, 5, 13, 0, 2, tzinfo=timezone.utc)
+                    return eco.transport(method, url, headers, body, timeout)
+
+                runner = AutonomousBotRunner(
+                    mode="bot-testing-area",
+                    tournament="32977",
+                    metaculus_client=MetaculusBotClient(token="tok", transport=advancing_mc_transport),
+                    research_pipeline=DivergentResearchPipeline(
+                        asknews_client=AskNewsClient(api_key="", transport=eco.transport),
+                        enable_url_fetch=False,
+                    ),
+                    committee=MultiModelCommittee(
+                        OpenRouterClient(api_key="or-key", transport=eco.transport, max_429_retries=1, sleep_fn=lambda _: None),
+                        models=DEFAULT_COMMITTEE_MODELS,
+                    ),
+                    ledger=ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret"),
+                    max_questions_per_run=4,
+                    telemetry_stream=io.StringIO(),
+                    enable_market_lookup=False,
+                    now_fn=lambda: clock["now"],
+                )
+                summary = runner.run()
+                submitted_qids = [fc[0]["question"] for fc in eco.submitted_forecasts]
+                self.assertEqual(summary["errors"], 0, close_field)
+                self.assertEqual(summary["submitted"], 4, close_field)
+                self.assertTrue(runner.last_run_complete, close_field)
+                self.assertNotIn(90101, submitted_qids, close_field)
+                self.assertIn(90201, submitted_qids, close_field)
+                chk = ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret")
+                self.assertIsNone(chk.get_status(90101, mode="bot-testing-area"), close_field)
+                chk.close()
+
+        # 2) Live-tournament: 90101 is open at page receipt, closes (actual_close_time) during inference -> skip POST, no reserve;
+        #    90102 arrives after close on page receipt -> skip; 90103 stays open -> submitted cleanly.
+        clock = {"now": datetime(2026, 5, 5, 13, 0, 0, tzinfo=timezone.utc)}
+        base_4 = _sample_4_type_api_posts(tournament_slug="spring-2027-ai", tournament_id=99999)["results"]
+        for p in base_4:
+            p["question"]["open_time"] = "2026-05-05T11:00:00Z"
+            p["question"]["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+            p["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+            p["question"]["actual_close_time"] = None
+            p["actual_close_time"] = None
+        base_4[0]["question"]["actual_close_time"] = "2026-05-05T13:00:05Z"
+        base_4[0]["actual_close_time"] = "2026-05-05T13:00:05Z"
+        base_4[1]["question"]["scheduled_close_time"] = "2026-05-05T13:00:01Z"
+        base_4[1]["scheduled_close_time"] = "2026-05-05T13:00:01Z"
+        page = {"next": None, "results": [base_4[0], base_4[1], base_4[2]]}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger_path = Path(tmpdir) / "live_clock.sqlite3"
+            eco = _MockEcosystem(credits_sequence=[90.0], posts_pages=[page])
+
+            def live_mc_transport(method, url, headers, body, timeout):
+                if "/posts/?" in url:
+                    clock["now"] = datetime(2026, 5, 5, 13, 0, 2, tzinfo=timezone.utc)
+                return eco.transport(method, url, headers, body, timeout)
+
+            def live_or_transport(method, url, headers, body, timeout):
+                res = eco.transport(method, url, headers, body, timeout)
+                if "/chat/completions" in url and clock["now"] < datetime(2026, 5, 5, 13, 0, 6, tzinfo=timezone.utc):
+                    clock["now"] = datetime(2026, 5, 5, 13, 0, 6, tzinfo=timezone.utc)
+                return res
+
+            runner = AutonomousBotRunner(
+                mode="live-tournament",
+                tournament="99999",
+                metaculus_client=MetaculusBotClient(token="tok", transport=live_mc_transport),
+                research_pipeline=DivergentResearchPipeline(
+                    asknews_client=AskNewsClient(api_key="", transport=eco.transport),
+                    enable_url_fetch=False,
+                ),
+                committee=MultiModelCommittee(
+                    OpenRouterClient(api_key="or-key", transport=live_or_transport, max_429_retries=1, sleep_fn=lambda _: None),
+                    models=DEFAULT_COMMITTEE_MODELS,
+                ),
+                ledger=ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret"),
+                max_questions_per_run=4,
+                telemetry_stream=io.StringIO(),
+                enable_market_lookup=False,
+                now_fn=lambda: clock["now"],
+            )
+            summary = runner.run()
+            submitted_qids = [fc[0]["question"] for fc in eco.submitted_forecasts]
+            self.assertEqual(summary["errors"], 0)
+            self.assertEqual(submitted_qids, [90103])
+            chk = ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret")
+            self.assertIsNone(chk.get_status(90101, mode="live-tournament"))
+            self.assertIsNone(chk.get_status(90102, mode="live-tournament"))
+            self.assertEqual(chk.get_status(90103, mode="live-tournament"), "submitted")
+            chk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

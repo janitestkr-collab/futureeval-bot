@@ -459,8 +459,36 @@ class OpenQuestionEnvelope:
     resolution_criteria: str = ""
     background: str = ""
     scheduled_close_time: str | None = None
+    actual_close_time: str | None = None
     has_existing_server_forecast: bool | None = False
     latest_server_forecast: dict[str, Any] | None = None
+
+    def is_open_for_write(self, now_utc: datetime) -> bool:
+        """Re-verify open/close bounds against a fresh UTC-aware clock before write actions."""
+        if now_utc.tzinfo is None:
+            return False
+        sched_raw = self.scheduled_close_time
+        if not sched_raw:
+            return False
+        try:
+            if parse_utc_timestamp(sched_raw, date_only_end_of_day=False) <= now_utc:
+                return False
+        except ValueError:
+            return False
+        for close_raw in (self.actual_close_time, self.question.actual_close_time):
+            if close_raw:
+                try:
+                    if parse_utc_timestamp(close_raw, date_only_end_of_day=False) <= now_utc:
+                        return False
+                except ValueError:
+                    return False
+        if self.question.open_time:
+            try:
+                if parse_utc_timestamp(self.question.open_time, date_only_end_of_day=False) > now_utc:
+                    return False
+            except ValueError:
+                return False
+        return True
 
     @classmethod
     def from_api_post(
@@ -597,6 +625,7 @@ class OpenQuestionEnvelope:
             resolution_criteria=criteria,
             background=background,
             scheduled_close_time=close_time,
+            actual_close_time=q.get("actual_close_time") or post.get("actual_close_time"),
             has_existing_server_forecast=existing_mf,
             latest_server_forecast=latest_mf,
         )
@@ -1187,6 +1216,7 @@ class MetaculusBotClient:
         max_pages: int = 10,
         deadline: float | None = None,
         now_utc: datetime | None = None,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> list[OpenQuestionEnvelope]:
         """Paginate open tournament posts and strictly verify tournament, status, close time, and links."""
         target_str = str(tournament).strip()
@@ -1222,6 +1252,7 @@ class MetaculusBotClient:
             if not isinstance(posts, list) or not posts:
                 break
 
+            page_now = now_fn() if now_fn is not None else now_utc
             for post in posts:
                 if deadline is not None and time.monotonic() >= deadline:
                     self.last_fetch_timed_out = True
@@ -1232,7 +1263,7 @@ class MetaculusBotClient:
                     post,
                     expected_tournament=target_str,
                     strict_write_checks=True,
-                    now_utc=now_utc,
+                    now_utc=page_now,
                 )
                 if env is not None and env.question.question_id not in seen_qids:
                     if env.has_existing_server_forecast is None:
@@ -1245,6 +1276,11 @@ class MetaculusBotClient:
                             if deadline is not None and time.monotonic() >= deadline:
                                 self.last_fetch_timed_out = True
                             env = replace(env, has_existing_server_forecast=verified)
+                            post_check_now = (
+                                now_fn() if now_fn is not None else (now_utc or datetime.now(timezone.utc))
+                            )
+                            if not env.is_open_for_write(post_check_now):
+                                continue
                     seen_qids.add(env.question.question_id)
                     envelopes.append(env)
 
@@ -1815,6 +1851,7 @@ class AutonomousBotRunner:
              recorded as `NO_WINDOW` solely to exercise the submission path.
         """
         now = now_utc or self._now_fn()
+        write_now = self._now_fn()
         self.smoke_window_status = {}
         self.smoke_no_window_types = set()
         recovery_envs: list[OpenQuestionEnvelope] = []
@@ -1842,6 +1879,8 @@ class AutonomousBotRunner:
                 # Prioritize comment-only recovery even when server `my_forecasts` is populated!
                 recovery_envs.append(env)
                 covered_types.add(q.question_type)
+                continue
+            if not env.is_open_for_write(write_now):
                 continue
             fresh_candidates.append(env)
 
@@ -2156,7 +2195,7 @@ class AutonomousBotRunner:
                     limit=fetch_limit,
                     max_pages=10,
                     deadline=deadline,
-                    now_utc=run_now,
+                    now_fn=self._now_fn,
                 )
                 if getattr(self.metaculus, "last_fetch_timed_out", False) or time.monotonic() >= deadline:
                     self.last_run_complete = False
@@ -2243,6 +2282,8 @@ class AutonomousBotRunner:
                 continue
 
             if self.mode != "dry-run":
+                if not env.is_open_for_write(self._now_fn()):
+                    continue
                 if env.has_existing_server_forecast is True:
                     self.firewall.record_duplicate_skip()
                     continue
@@ -2303,9 +2344,11 @@ class AutonomousBotRunner:
                     min_credits_usd=self.min_credits_usd,
                     estimated_call_cost_usd=self.estimated_call_cost_usd,
                 )
-                # Enforce deadline right after committee inference BEFORE posting any new forecast
+                # Enforce deadline and fresh write eligibility right after inference BEFORE posting
                 if time.monotonic() >= deadline:
                     raise _RunDeadlineExceeded()
+                if not env.is_open_for_write(self._now_fn()):
+                    continue
                 forecast_payload, comment_payload = self._build_payloads(result)
                 self._submit_two_phase_or_atomic(
                     q, forecast_payload, comment_payload, deadline=deadline
