@@ -1859,6 +1859,135 @@ class TestBotRunnerE2E(unittest.TestCase):
                 self.assertIsNone(chk.get_status(90101, mode=mode), mode)
                 chk.close()
 
+    def test_pagination_rejection_persists_and_strictest_post_question_bounds_win(self) -> None:
+        """Rejected IDs stay excluded across pages (zero repeat lookups); stricter post/question bounds win at both levels."""
+        from datetime import datetime, timezone
+
+        # 1) Page 1 rejects 90101 via detail closure; page 2 repeats 90101 as open (empty or None forecasts) -> 1 lookup, 0 POST
+        for page2_mf in ({"latest": None, "history": []}, None):
+            clock = {"now": datetime(2026, 5, 5, 13, 0, 0, tzinfo=timezone.utc)}
+            base_4 = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)["results"]
+            for p in base_4:
+                p["question"]["open_time"] = "2026-05-05T11:00:00Z"
+                p["question"]["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["question"]["actual_close_time"] = None
+                p["actual_close_time"] = None
+            p1_item = json.loads(json.dumps(base_4[0]))
+            p1_item["question"]["my_forecasts"] = None
+            p2_dup = json.loads(json.dumps(base_4[0]))
+            p2_dup["question"]["my_forecasts"] = page2_mf
+            p_alt = json.loads(json.dumps(base_4[0]))
+            p_alt["id"] = 92001
+            p_alt["question"]["id"] = 90201
+            p_alt["question"]["post_id"] = 92001
+            pages = [
+                {"next": "https://www.metaculus.com/api/posts/?offset=1", "results": [p1_item]},
+                {"next": None, "results": [p2_dup, p_alt, base_4[1], base_4[2], base_4[3]]},
+            ]
+            detail_calls = 0
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ledger_path = Path(tmpdir) / "pag_rej.sqlite3"
+                eco = _MockEcosystem(credits_sequence=[90.0], posts_pages=pages)
+
+                def transport(method, url, headers, body, timeout):
+                    nonlocal detail_calls
+                    if method == "GET" and url.endswith(f"/posts/{p1_item['id']}/"):
+                        detail_calls += 1
+                        return 200, json.dumps({
+                            "id": p1_item["id"],
+                            "status": "closed",
+                            "question": {"id": 90101, "status": "open", "my_forecasts": {"latest": None, "history": []}},
+                        }).encode("utf-8"), {}
+                    return eco.transport(method, url, headers, body, timeout)
+
+                runner = AutonomousBotRunner(
+                    mode="bot-testing-area",
+                    tournament="32977",
+                    metaculus_client=MetaculusBotClient(token="tok", transport=transport),
+                    research_pipeline=DivergentResearchPipeline(asknews_client=AskNewsClient(api_key=""), enable_url_fetch=False),
+                    committee=MultiModelCommittee(
+                        OpenRouterClient(api_key="or-key", transport=eco.transport, max_429_retries=1, sleep_fn=lambda _: None),
+                        models=DEFAULT_COMMITTEE_MODELS,
+                    ),
+                    ledger=ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret"),
+                    max_questions_per_run=4,
+                    telemetry_stream=io.StringIO(),
+                    enable_market_lookup=False,
+                    now_fn=lambda: clock["now"],
+                )
+                summary = runner.run()
+                self.assertEqual(detail_calls, 1, page2_mf)
+                self.assertEqual(summary["errors"], 0, page2_mf)
+                self.assertEqual(summary["submitted"], 4, page2_mf)
+                submitted_qids = [fc[0]["question"] for fc in eco.submitted_forecasts]
+                self.assertNotIn(90101, submitted_qids, page2_mf)
+                self.assertIn(90201, submitted_qids, page2_mf)
+
+        # 2) Detail lookup where stricter post-level bound conflicts with looser nested question-level bound -> drop 90101
+        cases = [
+            ("actual_close_time", "2026-05-05T13:00:01Z", "2026-06-01T00:00:00Z"),
+            ("scheduled_close_time", "2026-05-05T13:00:01Z", "2026-06-01T00:00:00Z"),
+            ("open_time", "2026-05-05T14:00:00Z", "2026-05-05T11:00:00Z"),
+        ]
+        for field, post_val, q_val in cases:
+            clock = {"now": datetime(2026, 5, 5, 13, 0, 0, tzinfo=timezone.utc)}
+            base_4 = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)["results"]
+            for p in base_4:
+                p["question"]["open_time"] = "2026-05-05T11:00:00Z"
+                p["question"]["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["question"]["actual_close_time"] = None
+                p["actual_close_time"] = None
+            p_chk = json.loads(json.dumps(base_4[0]))
+            p_chk["question"]["my_forecasts"] = None
+            p_alt = json.loads(json.dumps(base_4[0]))
+            p_alt["id"] = 92001
+            p_alt["question"]["id"] = 90201
+            p_alt["question"]["post_id"] = 92001
+            page = {"next": None, "results": [p_chk, p_alt, base_4[1], base_4[2], base_4[3]]}
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ledger_path = Path(tmpdir) / f"bound_{field}.sqlite3"
+                eco = _MockEcosystem(credits_sequence=[90.0], posts_pages=[page])
+
+                def transport(method, url, headers, body, timeout):
+                    if method == "GET" and url.endswith(f"/posts/{p_chk['id']}/"):
+                        clock["now"] = datetime(2026, 5, 5, 13, 0, 2, tzinfo=timezone.utc)
+                        return 200, json.dumps({
+                            "id": p_chk["id"],
+                            "status": "open",
+                            field: post_val,
+                            "question": {
+                                "id": 90101,
+                                "status": "open",
+                                field: q_val,
+                                "my_forecasts": {"latest": None, "history": []},
+                            },
+                        }).encode("utf-8"), {}
+                    return eco.transport(method, url, headers, body, timeout)
+
+                runner = AutonomousBotRunner(
+                    mode="bot-testing-area",
+                    tournament="32977",
+                    metaculus_client=MetaculusBotClient(token="tok", transport=transport),
+                    research_pipeline=DivergentResearchPipeline(asknews_client=AskNewsClient(api_key=""), enable_url_fetch=False),
+                    committee=MultiModelCommittee(
+                        OpenRouterClient(api_key="or-key", transport=eco.transport, max_429_retries=1, sleep_fn=lambda _: None),
+                        models=DEFAULT_COMMITTEE_MODELS,
+                    ),
+                    ledger=ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret"),
+                    max_questions_per_run=4,
+                    telemetry_stream=io.StringIO(),
+                    enable_market_lookup=False,
+                    now_fn=lambda: clock["now"],
+                )
+                summary = runner.run()
+                self.assertEqual(summary["errors"], 0, field)
+                self.assertEqual(summary["submitted"], 4, field)
+                submitted_qids = [fc[0]["question"] for fc in eco.submitted_forecasts]
+                self.assertNotIn(90101, submitted_qids, field)
+                self.assertIn(90201, submitted_qids, field)
+
 
 if __name__ == "__main__":
     unittest.main()

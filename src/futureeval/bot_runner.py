@@ -113,6 +113,25 @@ def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
+def _strictest_timestamp(candidates: Sequence[Any], *, pick: str) -> tuple[bool, str | None]:
+    """Validate every non-empty timestamp candidate and return `(ok, earliest|latest)`."""
+    best_dt: datetime | None = None
+    best_raw: str | None = None
+    for raw in candidates:
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        if not isinstance(raw, str):
+            return False, None
+        try:
+            dt = parse_utc_timestamp(raw, date_only_end_of_day=False)
+        except (ValueError, TypeError):
+            return False, None
+        if best_dt is None or (pick == "earliest" and dt < best_dt) or (pick == "latest" and dt > best_dt):
+            best_dt = dt
+            best_raw = raw
+    return True, best_raw
+
+
 def _parse_forecast_start_time(obj: dict[str, Any]) -> float | None:
     """Parse optional `start_time` (epoch float or ISO-8601 string) from ForecastSerializer."""
     raw = obj.get("start_time")
@@ -464,6 +483,7 @@ class OpenQuestionEnvelope:
     background: str = ""
     scheduled_close_time: str | None = None
     actual_close_time: str | None = None
+    write_open_time: str | None = None
     has_existing_server_forecast: bool | None = False
     latest_server_forecast: dict[str, Any] | None = None
 
@@ -486,12 +506,13 @@ class OpenQuestionEnvelope:
                         return False
                 except ValueError:
                     return False
-        if self.question.open_time:
-            try:
-                if parse_utc_timestamp(self.question.open_time, date_only_end_of_day=False) > now_utc:
+        for open_raw in (self.question.open_time, self.write_open_time):
+            if open_raw:
+                try:
+                    if parse_utc_timestamp(open_raw, date_only_end_of_day=False) > now_utc:
+                        return False
+                except ValueError:
                     return False
-            except ValueError:
-                return False
         return True
 
     @classmethod
@@ -548,33 +569,37 @@ class OpenQuestionEnvelope:
             if expected_tournament is not None and not _tournament_matches(post, expected_tournament):
                 return None
 
+            ok_s, sched_close_raw = _strictest_timestamp(
+                (q.get("scheduled_close_time"), post.get("scheduled_close_time")), pick="earliest"
+            )
+            if not ok_s or not sched_close_raw:
+                return None
+            if parse_utc_timestamp(sched_close_raw, date_only_end_of_day=False) <= now:
+                return None
+
+            ok_a, actual_close_raw = _strictest_timestamp(
+                (q.get("actual_close_time"), post.get("actual_close_time")), pick="earliest"
+            )
+            if not ok_a:
+                return None
+            if actual_close_raw and parse_utc_timestamp(actual_close_raw, date_only_end_of_day=False) <= now:
+                return None
+
+            ok_o_min, open_earliest = _strictest_timestamp(
+                (q.get("open_time"), post.get("open_time")), pick="earliest"
+            )
+            ok_o_max, open_latest = _strictest_timestamp(
+                (q.get("open_time"), post.get("open_time")), pick="latest"
+            )
+            if not ok_o_min or not ok_o_max:
+                return None
+            if open_latest and parse_utc_timestamp(open_latest, date_only_end_of_day=False) > now:
+                return None
+        else:
             sched_close_raw = q.get("scheduled_close_time") or post.get("scheduled_close_time")
-            if not sched_close_raw:
-                return None
-            try:
-                close_dt = parse_utc_timestamp(sched_close_raw, date_only_end_of_day=False)
-            except ValueError:
-                return None
-            if close_dt <= now:
-                return None
-
             actual_close_raw = q.get("actual_close_time") or post.get("actual_close_time")
-            if actual_close_raw:
-                try:
-                    actual_close_dt = parse_utc_timestamp(actual_close_raw, date_only_end_of_day=False)
-                    if actual_close_dt <= now:
-                        return None
-                except ValueError:
-                    return None
-
-            open_raw = q.get("open_time") or post.get("open_time")
-            if open_raw:
-                try:
-                    open_dt = parse_utc_timestamp(open_raw, date_only_end_of_day=False)
-                    if open_dt > now:
-                        return None
-                except ValueError:
-                    return None
+            open_earliest = q.get("open_time") or post.get("open_time")
+            open_latest = open_earliest
 
         scaling_obj = None
         if qtype in CONTINUOUS_QUESTION_TYPES:
@@ -591,12 +616,7 @@ class OpenQuestionEnvelope:
                 return None
 
         options = tuple(str(o) for o in (q.get("options") or ()))
-        close_time = (
-            q.get("scheduled_close_time")
-            or post.get("scheduled_close_time")
-            or q.get("actual_close_time")
-            or post.get("actual_close_time")
-        )
+        close_time = sched_close_raw or actual_close_raw
         try:
             spec = QuestionSpec(
                 question_id=question_id,
@@ -608,7 +628,7 @@ class OpenQuestionEnvelope:
                 question_weight=float(q.get("question_weight", 1.0) or 1.0),
                 unit=str(q.get("unit") or ""),
                 actual_close_time=close_time,
-                open_time=q.get("open_time") or post.get("open_time"),
+                open_time=open_earliest,
                 actual_resolve_time=q.get("scheduled_resolve_time") or post.get("scheduled_resolve_time"),
             )
         except ValueError:
@@ -629,7 +649,8 @@ class OpenQuestionEnvelope:
             resolution_criteria=criteria,
             background=background,
             scheduled_close_time=close_time,
-            actual_close_time=q.get("actual_close_time") or post.get("actual_close_time"),
+            actual_close_time=actual_close_raw,
+            write_open_time=open_latest,
             has_existing_server_forecast=existing_mf,
             latest_server_forecast=latest_mf,
         )
@@ -1226,8 +1247,9 @@ class MetaculusBotClient:
         """Paginate open tournament posts and strictly verify tournament, status, close time, and links."""
         target_str = str(tournament).strip()
         page_size = int(min(max(limit, 1), 100))
-        envelopes: list[OpenQuestionEnvelope] = []
-        seen_qids: set[int] = set()
+        envelopes: list[OpenQuestionEnvelope | None] = []
+        accepted_idx: dict[int, int] = {}
+        rejected_qids: set[int] = set()
         offset = 0
         self.last_fetch_timed_out = False
 
@@ -1264,67 +1286,148 @@ class MetaculusBotClient:
                     break
                 if not isinstance(post, dict):
                     continue
+                raw_q_obj = post.get("question")
+                raw_qid_val = raw_q_obj.get("id") if isinstance(raw_q_obj, dict) else None
+                raw_qid: int | None = None
+                if raw_qid_val is not None and not isinstance(raw_qid_val, bool):
+                    try:
+                        raw_qid = int(raw_qid_val)
+                    except (TypeError, ValueError):
+                        raw_qid = None
+                if raw_qid is not None and raw_qid in rejected_qids:
+                    continue
                 env = OpenQuestionEnvelope.from_api_post(
                     post,
                     expected_tournament=target_str,
                     strict_write_checks=True,
                     now_utc=page_now,
                 )
-                if env is not None and env.question.question_id not in seen_qids:
-                    if env.has_existing_server_forecast is None:
+                if env is None:
+                    if raw_qid is not None:
+                        rejected_qids.add(raw_qid)
+                        prior_pos = accepted_idx.pop(raw_qid, None)
+                        if prior_pos is not None:
+                            envelopes[prior_pos] = None
+                    continue
+                qid = env.question.question_id
+                if qid in rejected_qids:
+                    continue
+                if qid in accepted_idx:
+                    prior_pos = accepted_idx[qid]
+                    prev = envelopes[prior_pos]
+                    if prev is None:
+                        continue
+                    ok_s, new_sched = _strictest_timestamp(
+                        (prev.scheduled_close_time, env.scheduled_close_time), pick="earliest"
+                    )
+                    ok_a, new_actual = _strictest_timestamp(
+                        (prev.actual_close_time, env.actual_close_time), pick="earliest"
+                    )
+                    ok_o_min, new_open_min = _strictest_timestamp(
+                        (prev.question.open_time, env.question.open_time), pick="earliest"
+                    )
+                    ok_o_max, new_open_max = _strictest_timestamp(
+                        (prev.write_open_time, prev.question.open_time, env.write_open_time, env.question.open_time),
+                        pick="latest",
+                    )
+                    if not (ok_s and ok_a and ok_o_min and ok_o_max) or not new_sched:
+                        rejected_qids.add(qid)
+                        accepted_idx.pop(qid, None)
+                        envelopes[prior_pos] = None
+                        continue
+                    merged_mf = prev.has_existing_server_forecast
+                    if env.has_existing_server_forecast is True:
+                        merged_mf = True
+                    elif merged_mf is None and env.has_existing_server_forecast is False:
+                        merged_mf = False
+                    tightened = replace(
+                        prev,
+                        scheduled_close_time=new_sched,
+                        actual_close_time=new_actual,
+                        write_open_time=new_open_max,
+                        has_existing_server_forecast=merged_mf,
+                        question=replace(
+                            prev.question,
+                            actual_close_time=new_actual or new_sched,
+                            open_time=new_open_min,
+                        ),
+                    )
+                    check_now = page_now if page_now is not None else datetime.now(timezone.utc)
+                    if not tightened.is_open_for_write(check_now):
+                        rejected_qids.add(qid)
+                        accepted_idx.pop(qid, None)
+                        envelopes[prior_pos] = None
+                    else:
+                        envelopes[prior_pos] = tightened
+                    continue
+
+                if env.has_existing_server_forecast is None:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        self.last_fetch_timed_out = True
+                    else:
+                        verified = self.check_server_has_forecast(
+                            env.question.post_id, env.question.question_id
+                        )
+                        cached_detail = getattr(self, "_last_detail_post", None)
+                        self._last_detail_post = None
                         if deadline is not None and time.monotonic() >= deadline:
                             self.last_fetch_timed_out = True
-                        else:
-                            verified = self.check_server_has_forecast(
-                                env.question.post_id, env.question.question_id
-                            )
-                            cached_detail = getattr(self, "_last_detail_post", None)
-                            self._last_detail_post = None
-                            if deadline is not None and time.monotonic() >= deadline:
-                                self.last_fetch_timed_out = True
-                            if (
-                                cached_detail is not None
-                                and cached_detail[0] == env.question.post_id
-                                and cached_detail[1] == env.question.question_id
-                            ):
-                                dpost = cached_detail[2]
-                                dq = dpost.get("question") if isinstance(dpost.get("question"), dict) else {}
-                                if dpost.get("status") is not None and str(dpost["status"]).strip().lower() != "open":
-                                    continue
-                                if dq.get("status") is not None and str(dq["status"]).strip().lower() != "open":
-                                    continue
-                                refs, top_ids = _extract_project_refs(dpost)
-                                if (refs or top_ids) and not _tournament_matches(dpost, target_str):
-                                    continue
-                                new_sched = (
-                                    dq.get("scheduled_close_time")
-                                    or dpost.get("scheduled_close_time")
-                                    or env.scheduled_close_time
-                                )
-                                new_actual = (
-                                    dq.get("actual_close_time")
-                                    or dpost.get("actual_close_time")
-                                    or env.actual_close_time
-                                )
-                                new_open = dq.get("open_time") or dpost.get("open_time") or env.question.open_time
-                                env = replace(
-                                    env,
-                                    scheduled_close_time=new_sched,
-                                    actual_close_time=new_actual,
-                                    question=replace(
-                                        env.question,
-                                        actual_close_time=new_actual or new_sched,
-                                        open_time=new_open,
-                                    ),
-                                )
-                            env = replace(env, has_existing_server_forecast=verified)
-                            post_check_now = (
-                                now_fn() if now_fn is not None else (now_utc or datetime.now(timezone.utc))
-                            )
-                            if not env.is_open_for_write(post_check_now):
+                        if (
+                            cached_detail is not None
+                            and cached_detail[0] == env.question.post_id
+                            and cached_detail[1] == env.question.question_id
+                        ):
+                            dpost = cached_detail[2]
+                            dq = dpost.get("question") if isinstance(dpost.get("question"), dict) else {}
+                            if dpost.get("status") is not None and str(dpost["status"]).strip().lower() != "open":
+                                rejected_qids.add(qid)
                                 continue
-                    seen_qids.add(env.question.question_id)
-                    envelopes.append(env)
+                            if dq.get("status") is not None and str(dq["status"]).strip().lower() != "open":
+                                rejected_qids.add(qid)
+                                continue
+                            refs, top_ids = _extract_project_refs(dpost)
+                            if (refs or top_ids) and not _tournament_matches(dpost, target_str):
+                                rejected_qids.add(qid)
+                                continue
+                            ok_s, new_sched = _strictest_timestamp(
+                                (dq.get("scheduled_close_time"), dpost.get("scheduled_close_time"), env.scheduled_close_time),
+                                pick="earliest",
+                            )
+                            ok_a, new_actual = _strictest_timestamp(
+                                (dq.get("actual_close_time"), dpost.get("actual_close_time"), env.actual_close_time),
+                                pick="earliest",
+                            )
+                            ok_o_min, new_open_min = _strictest_timestamp(
+                                (dq.get("open_time"), dpost.get("open_time"), env.question.open_time),
+                                pick="earliest",
+                            )
+                            ok_o_max, new_open_max = _strictest_timestamp(
+                                (dq.get("open_time"), dpost.get("open_time"), env.write_open_time, env.question.open_time),
+                                pick="latest",
+                            )
+                            if not (ok_s and ok_a and ok_o_min and ok_o_max) or not new_sched:
+                                rejected_qids.add(qid)
+                                continue
+                            env = replace(
+                                env,
+                                scheduled_close_time=new_sched,
+                                actual_close_time=new_actual,
+                                write_open_time=new_open_max,
+                                question=replace(
+                                    env.question,
+                                    actual_close_time=new_actual or new_sched,
+                                    open_time=new_open_min,
+                                ),
+                            )
+                        env = replace(env, has_existing_server_forecast=verified)
+                        post_check_now = (
+                            now_fn() if now_fn is not None else (now_utc or datetime.now(timezone.utc))
+                        )
+                        if not env.is_open_for_write(post_check_now):
+                            rejected_qids.add(qid)
+                            continue
+                accepted_idx[qid] = len(envelopes)
+                envelopes.append(env)
 
             if self.last_fetch_timed_out or (deadline is not None and time.monotonic() >= deadline):
                 self.last_fetch_timed_out = True
@@ -1337,7 +1440,7 @@ class MetaculusBotClient:
             if len(posts) < page_size and not next_url:
                 break
 
-        return envelopes
+        return [e for e in envelopes if e is not None]
 
     def fetch_server_latest_forecast(
         self, post_id: int, question_id: int
