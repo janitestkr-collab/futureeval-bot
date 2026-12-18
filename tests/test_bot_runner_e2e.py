@@ -1724,6 +1724,141 @@ class TestBotRunnerE2E(unittest.TestCase):
             self.assertEqual(chk.get_status(90103, mode="live-tournament"), "submitted")
             chk.close()
 
+    def test_expiry_during_reservation_and_detail_lookup_closure_never_post(self) -> None:
+        """Expiry during payload/reservation releases unsent reservation; detail closure/tightened bounds drop candidate."""
+        from datetime import datetime, timezone
+
+        # 1) Expiry during SQLite reservation across both modes and both endpoints (two-phase & atomic)
+        for mode, tourney in (("bot-testing-area", "32977"), ("live-tournament", "99999")):
+            for use_atomic in (False, True):
+                for close_field in ("scheduled_close_time", "actual_close_time"):
+                    clock = {"now": datetime(2026, 5, 5, 13, 0, 0, tzinfo=timezone.utc)}
+                    slug = "bot-testing-area" if mode == "bot-testing-area" else "spring-2027-ai"
+                    base_4 = _sample_4_type_api_posts(tournament_slug=slug, tournament_id=int(tourney))["results"]
+                    for p in base_4:
+                        p["question"]["open_time"] = "2026-05-05T11:00:00Z"
+                        p["question"]["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                        p["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                        p["question"]["actual_close_time"] = None
+                        p["actual_close_time"] = None
+                    base_4[0]["question"][close_field] = "2026-05-05T13:00:01Z"
+                    base_4[0][close_field] = "2026-05-05T13:00:01Z"
+                    page = {"next": None, "results": base_4}
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        ledger_path = Path(tmpdir) / "res_exp.sqlite3"
+                        eco = _MockEcosystem(credits_sequence=[90.0], posts_pages=[page])
+                        led = ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret")
+                        orig_rec = led.record_forecast
+
+                        def advancing_rec(*args, **kwargs):
+                            out = orig_rec(*args, **kwargs)
+                            if kwargs.get("question_id") == 90101 and kwargs.get("status") == "reserved":
+                                clock["now"] = datetime(2026, 5, 5, 13, 0, 2, tzinfo=timezone.utc)
+                            return out
+
+                        led.record_forecast = advancing_rec  # type: ignore[method-assign]
+                        runner = AutonomousBotRunner(
+                            mode=mode,
+                            tournament=tourney,
+                            metaculus_client=MetaculusBotClient(token="tok", transport=eco.transport),
+                            research_pipeline=DivergentResearchPipeline(
+                                asknews_client=AskNewsClient(api_key="", transport=eco.transport),
+                                enable_url_fetch=False,
+                            ),
+                            committee=MultiModelCommittee(
+                                OpenRouterClient(api_key="or-key", transport=eco.transport, max_429_retries=1, sleep_fn=lambda _: None),
+                                models=DEFAULT_COMMITTEE_MODELS,
+                            ),
+                            ledger=led,
+                            max_questions_per_run=4,
+                            use_atomic_endpoint=use_atomic,
+                            telemetry_stream=io.StringIO(),
+                            enable_market_lookup=False,
+                            now_fn=lambda: clock["now"],
+                        )
+                        summary = runner.run()
+                        submitted_qids = (
+                            [p["forecasts"][0]["question"] for p in eco.atomic_submissions]
+                            if use_atomic
+                            else [fc[0]["question"] for fc in eco.submitted_forecasts]
+                        )
+                        ctx = (mode, use_atomic, close_field)
+                        self.assertEqual(summary["errors"], 0, ctx)
+                        self.assertNotIn(90101, submitted_qids, ctx)
+                        self.assertEqual(len(submitted_qids), 3, ctx)
+                        chk = ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret")
+                        self.assertIsNone(chk.get_status(90101, mode=mode), ctx)
+                        chk.close()
+                        if mode == "bot-testing-area":
+                            self.assertFalse(runner.last_run_complete, ctx)
+
+        # 2) Detail lookup returning closed status or tightened actual_close_time drops 90101 before selection (4/4 in smoke)
+        for mode, tourney in (("bot-testing-area", "32977"), ("live-tournament", "99999")):
+            clock = {"now": datetime(2026, 5, 5, 13, 0, 0, tzinfo=timezone.utc)}
+            slug = "bot-testing-area" if mode == "bot-testing-area" else "spring-2027-ai"
+            base_4 = _sample_4_type_api_posts(tournament_slug=slug, tournament_id=int(tourney))["results"]
+            for p in base_4:
+                p["question"]["open_time"] = "2026-05-05T11:00:00Z"
+                p["question"]["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["question"]["actual_close_time"] = None
+                p["actual_close_time"] = None
+            p_closed = json.loads(json.dumps(base_4[0]))
+            p_closed["question"]["my_forecasts"] = None  # force detail lookup
+            p_alt = json.loads(json.dumps(base_4[0]))
+            p_alt["id"] = 92001
+            p_alt["question"]["id"] = 90201
+            p_alt["question"]["post_id"] = 92001
+            page = {"next": None, "results": [p_closed, p_alt, base_4[1], base_4[2], base_4[3]]}
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ledger_path = Path(tmpdir) / "detail_closed.sqlite3"
+                eco = _MockEcosystem(credits_sequence=[90.0], posts_pages=[page])
+
+                def detail_transport(method, url, headers, body, timeout):
+                    if method == "GET" and url.endswith(f"/posts/{p_closed['id']}/"):
+                        clock["now"] = datetime(2026, 5, 5, 13, 0, 2, tzinfo=timezone.utc)
+                        detail = {
+                            "id": p_closed["id"],
+                            "status": "closed",
+                            "question": {
+                                "id": 90101,
+                                "status": "closed",
+                                "actual_close_time": "2026-05-05T13:00:01Z",
+                                "my_forecasts": {"latest": None, "history": []},
+                            },
+                        }
+                        return 200, json.dumps(detail).encode("utf-8"), {}
+                    return eco.transport(method, url, headers, body, timeout)
+
+                runner = AutonomousBotRunner(
+                    mode=mode,
+                    tournament=tourney,
+                    metaculus_client=MetaculusBotClient(token="tok", transport=detail_transport),
+                    research_pipeline=DivergentResearchPipeline(
+                        asknews_client=AskNewsClient(api_key="", transport=eco.transport),
+                        enable_url_fetch=False,
+                    ),
+                    committee=MultiModelCommittee(
+                        OpenRouterClient(api_key="or-key", transport=eco.transport, max_429_retries=1, sleep_fn=lambda _: None),
+                        models=DEFAULT_COMMITTEE_MODELS,
+                    ),
+                    ledger=ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret"),
+                    max_questions_per_run=4,
+                    telemetry_stream=io.StringIO(),
+                    enable_market_lookup=False,
+                    now_fn=lambda: clock["now"],
+                )
+                summary = runner.run()
+                submitted_qids = [fc[0]["question"] for fc in eco.submitted_forecasts]
+                self.assertEqual(summary["errors"], 0, mode)
+                self.assertEqual(summary["submitted"], 4, mode)
+                self.assertTrue(runner.last_run_complete, mode)
+                self.assertNotIn(90101, submitted_qids, mode)
+                self.assertIn(90201, submitted_qids, mode)
+                chk = ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret")
+                self.assertIsNone(chk.get_status(90101, mode=mode), mode)
+                chk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

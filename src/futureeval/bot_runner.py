@@ -101,6 +101,10 @@ class _RunDeadlineExceeded(Exception):
     """Internal control-flow signal when the soft wall-clock run deadline is reached."""
 
 
+class _WriteEligibilityExpired(Exception):
+    """Internal signal raised strictly before HTTP POST dispatch when close/open bounds expire."""
+
+
 class _RecoveryLookupAmbiguous(RuntimeError):
     """Internal control-flow signal to halt remaining writes when crash-recovery verification is ambiguous."""
 
@@ -1191,6 +1195,7 @@ class MetaculusBotClient:
         self.timeout = timeout
         self.user_agent = user_agent
         self.last_fetch_timed_out = False
+        self._last_detail_post: tuple[int, int, dict[str, Any]] | None = None
 
     @property
     def is_configured(self) -> bool:
@@ -1273,8 +1278,45 @@ class MetaculusBotClient:
                             verified = self.check_server_has_forecast(
                                 env.question.post_id, env.question.question_id
                             )
+                            cached_detail = getattr(self, "_last_detail_post", None)
+                            self._last_detail_post = None
                             if deadline is not None and time.monotonic() >= deadline:
                                 self.last_fetch_timed_out = True
+                            if (
+                                cached_detail is not None
+                                and cached_detail[0] == env.question.post_id
+                                and cached_detail[1] == env.question.question_id
+                            ):
+                                dpost = cached_detail[2]
+                                dq = dpost.get("question") if isinstance(dpost.get("question"), dict) else {}
+                                if dpost.get("status") is not None and str(dpost["status"]).strip().lower() != "open":
+                                    continue
+                                if dq.get("status") is not None and str(dq["status"]).strip().lower() != "open":
+                                    continue
+                                refs, top_ids = _extract_project_refs(dpost)
+                                if (refs or top_ids) and not _tournament_matches(dpost, target_str):
+                                    continue
+                                new_sched = (
+                                    dq.get("scheduled_close_time")
+                                    or dpost.get("scheduled_close_time")
+                                    or env.scheduled_close_time
+                                )
+                                new_actual = (
+                                    dq.get("actual_close_time")
+                                    or dpost.get("actual_close_time")
+                                    or env.actual_close_time
+                                )
+                                new_open = dq.get("open_time") or dpost.get("open_time") or env.question.open_time
+                                env = replace(
+                                    env,
+                                    scheduled_close_time=new_sched,
+                                    actual_close_time=new_actual,
+                                    question=replace(
+                                        env.question,
+                                        actual_close_time=new_actual or new_sched,
+                                        open_time=new_open,
+                                    ),
+                                )
                             env = replace(env, has_existing_server_forecast=verified)
                             post_check_now = (
                                 now_fn() if now_fn is not None else (now_utc or datetime.now(timezone.utc))
@@ -1336,6 +1378,7 @@ class MetaculusBotClient:
 
     def check_server_has_forecast(self, post_id: int, question_id: int) -> bool | None:
         """Mechanically check `GET /api/posts/{post_id}/` for existing `my_forecasts` after ambiguous error."""
+        self._last_detail_post = None
         url = f"{self.base_url}/posts/{int(post_id)}/"
         try:
             status, raw, _hdrs = self._transport("GET", url, self._headers(), None, min(self.timeout, 15.0))
@@ -1344,9 +1387,16 @@ class MetaculusBotClient:
             post = json.loads(raw.decode("utf-8"))
             if not isinstance(post, dict):
                 return None
-            q = post.get("question")
-            if not isinstance(q, dict) or int(q.get("id", -1)) != int(question_id):
+            raw_pid = post.get("id")
+            if raw_pid is not None and (isinstance(raw_pid, bool) or int(raw_pid) != int(post_id)):
                 return None
+            q = post.get("question")
+            if not isinstance(q, dict):
+                return None
+            raw_qid = q.get("id")
+            if raw_qid is None or isinstance(raw_qid, bool) or int(raw_qid) != int(question_id):
+                return None
+            self._last_detail_post = (int(post_id), int(question_id), post)
             return _has_existing_my_forecasts(q)
         except Exception:
             return None
@@ -1602,13 +1652,22 @@ class MetaculusBotClient:
         except Exception:
             return None
 
-    def submit_forecast(self, question: QuestionSpec, payload: list[dict[str, Any]]) -> int:
+    def submit_forecast(
+        self,
+        question: QuestionSpec,
+        payload: list[dict[str, Any]],
+        *,
+        pre_dispatch_check: Callable[[], bool] | None = None,
+    ) -> int:
         """Validate server-exact contract and POST forecast array to `/api/questions/forecast/` (HTTP 201)."""
         validate_forecast_payload(payload, question)
         url = f"{self.base_url}/questions/forecast/"
         body = serialize_json_strict(payload).encode("utf-8")
+        headers = self._headers(content_json=True)
+        if pre_dispatch_check is not None and not pre_dispatch_check():
+            raise _WriteEligibilityExpired()
         status, _raw, _hdrs = self._transport(
-            "POST", url, self._headers(content_json=True), body, self.timeout
+            "POST", url, headers, body, self.timeout
         )
         if status != 201:
             raise HttpStatusError(status)
@@ -1658,6 +1717,8 @@ class MetaculusBotClient:
         question: QuestionSpec,
         forecast_payload: list[dict[str, Any]],
         comment_payload: dict[str, Any],
+        *,
+        pre_dispatch_check: Callable[[], bool] | None = None,
     ) -> int:
         """Submit forecast and private comment atomically via `POST /api/questions/bulk-forecast-comment/`."""
         validate_forecast_payload(forecast_payload, question)
@@ -1670,8 +1731,11 @@ class MetaculusBotClient:
         body = serialize_json_strict(
             {"forecasts": forecast_payload, "comments": [comment_payload]}
         ).encode("utf-8")
+        headers = self._headers(content_json=True)
+        if pre_dispatch_check is not None and not pre_dispatch_check():
+            raise _WriteEligibilityExpired()
         status, _raw, _hdrs = self._transport(
-            "POST", url, self._headers(content_json=True), body, self.timeout
+            "POST", url, headers, body, self.timeout
         )
         if status != 201:
             raise HttpStatusError(status)
@@ -1926,20 +1990,39 @@ class AutonomousBotRunner:
         comment_payload: dict[str, Any],
         *,
         deadline: float | None = None,
+        envelope: OpenQuestionEnvelope | None = None,
     ) -> bool:
         """Execute crash-safe two-phase submission (or optional atomic endpoint)."""
         if deadline is not None and time.monotonic() >= deadline:
             raise _RunDeadlineExceeded()
+        if envelope is not None and not envelope.is_open_for_write(self._now_fn()):
+            return False
         self.ledger.record_forecast(question_id=q.question_id, post_id=q.post_id,
                                     mode=self.mode, tournament=self.tournament, status="reserved")
         self.ledger._check_lock()
         if deadline is not None and time.monotonic() >= deadline:
             self.ledger.release_rejected(q.question_id, self.mode)
             raise _RunDeadlineExceeded()
+        if envelope is not None and not envelope.is_open_for_write(self._now_fn()):
+            self.ledger.release_rejected(q.question_id, self.mode)
+            return False
+
+        def _pre_dispatch_ok() -> bool:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _RunDeadlineExceeded()
+            return envelope is None or envelope.is_open_for_write(self._now_fn())
 
         if self.use_atomic_endpoint:
             try:
-                status = self.metaculus.submit_forecast_and_comment_atomic(q, forecast_payload, comment_payload)
+                status = self.metaculus.submit_forecast_and_comment_atomic(
+                    q, forecast_payload, comment_payload, pre_dispatch_check=_pre_dispatch_ok
+                )
+            except _WriteEligibilityExpired:
+                self.ledger.release_rejected(q.question_id, self.mode)
+                return False
+            except _RunDeadlineExceeded:
+                self.ledger.release_rejected(q.question_id, self.mode)
+                raise
             except HttpStatusError as exc:
                 if exc.status_code >= 500:
                     has_fc = self.metaculus.check_server_has_forecast(q.post_id, q.question_id)
@@ -1997,7 +2080,15 @@ class AutonomousBotRunner:
 
         # Phase 1: POST forecast (HTTP 201 required)
         try:
-            fc_status = self.metaculus.submit_forecast(q, forecast_payload)
+            fc_status = self.metaculus.submit_forecast(
+                q, forecast_payload, pre_dispatch_check=_pre_dispatch_ok
+            )
+        except _WriteEligibilityExpired:
+            self.ledger.release_rejected(q.question_id, self.mode)
+            return False
+        except _RunDeadlineExceeded:
+            self.ledger.release_rejected(q.question_id, self.mode)
+            raise
         except HttpStatusError as exc:
             if exc.status_code >= 500:
                 # Uncertain 5xx: mechanically verify server my_forecasts before deciding
@@ -2350,10 +2441,10 @@ class AutonomousBotRunner:
                 if not env.is_open_for_write(self._now_fn()):
                     continue
                 forecast_payload, comment_payload = self._build_payloads(result)
-                self._submit_two_phase_or_atomic(
-                    q, forecast_payload, comment_payload, deadline=deadline
+                submitted_ok = self._submit_two_phase_or_atomic(
+                    q, forecast_payload, comment_payload, deadline=deadline, envelope=env
                 )
-                if self.mode == "bot-testing-area":
+                if submitted_ok and self.mode == "bot-testing-area":
                     self.smoke_types_completed.add(q.question_type)
             except _RunDeadlineExceeded:
                 self.last_run_complete = False
