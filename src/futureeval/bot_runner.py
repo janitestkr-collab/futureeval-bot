@@ -123,8 +123,8 @@ def _strictest_timestamp(candidates: Sequence[Any], *, pick: str) -> tuple[bool,
         if not isinstance(raw, str):
             return False, None
         try:
-            dt = parse_utc_timestamp(raw, date_only_end_of_day=False)
-        except (ValueError, TypeError):
+            dt = parse_utc_timestamp(raw, date_only_end_of_day=False).astimezone(timezone.utc)
+        except (ValueError, TypeError, OverflowError):
             return False, None
         if best_dt is None or (pick == "earliest" and dt < best_dt) or (pick == "latest" and dt > best_dt):
             best_dt = dt
@@ -491,27 +491,31 @@ class OpenQuestionEnvelope:
         """Re-verify open/close bounds against a fresh UTC-aware clock before write actions."""
         if now_utc.tzinfo is None:
             return False
+        try:
+            now_u = now_utc.astimezone(timezone.utc)
+        except (ValueError, TypeError, OverflowError):
+            return False
         sched_raw = self.scheduled_close_time
         if not sched_raw:
             return False
         try:
-            if parse_utc_timestamp(sched_raw, date_only_end_of_day=False) <= now_utc:
+            if parse_utc_timestamp(sched_raw, date_only_end_of_day=False).astimezone(timezone.utc) <= now_u:
                 return False
-        except ValueError:
+        except (ValueError, TypeError, OverflowError):
             return False
         for close_raw in (self.actual_close_time, self.question.actual_close_time):
             if close_raw:
                 try:
-                    if parse_utc_timestamp(close_raw, date_only_end_of_day=False) <= now_utc:
+                    if parse_utc_timestamp(close_raw, date_only_end_of_day=False).astimezone(timezone.utc) <= now_u:
                         return False
-                except ValueError:
+                except (ValueError, TypeError, OverflowError):
                     return False
         for open_raw in (self.question.open_time, self.write_open_time):
             if open_raw:
                 try:
-                    if parse_utc_timestamp(open_raw, date_only_end_of_day=False) > now_utc:
+                    if parse_utc_timestamp(open_raw, date_only_end_of_day=False).astimezone(timezone.utc) > now_u:
                         return False
-                except ValueError:
+                except (ValueError, TypeError, OverflowError):
                     return False
         return True
 
@@ -569,12 +573,19 @@ class OpenQuestionEnvelope:
             if expected_tournament is not None and not _tournament_matches(post, expected_tournament):
                 return None
 
+            try:
+                if now.tzinfo is None:
+                    return None
+                now_u = now.astimezone(timezone.utc)
+            except (ValueError, TypeError, OverflowError):
+                return None
+
             ok_s, sched_close_raw = _strictest_timestamp(
                 (q.get("scheduled_close_time"), post.get("scheduled_close_time")), pick="earliest"
             )
             if not ok_s or not sched_close_raw:
                 return None
-            if parse_utc_timestamp(sched_close_raw, date_only_end_of_day=False) <= now:
+            if parse_utc_timestamp(sched_close_raw, date_only_end_of_day=False).astimezone(timezone.utc) <= now_u:
                 return None
 
             ok_a, actual_close_raw = _strictest_timestamp(
@@ -582,7 +593,7 @@ class OpenQuestionEnvelope:
             )
             if not ok_a:
                 return None
-            if actual_close_raw and parse_utc_timestamp(actual_close_raw, date_only_end_of_day=False) <= now:
+            if actual_close_raw and parse_utc_timestamp(actual_close_raw, date_only_end_of_day=False).astimezone(timezone.utc) <= now_u:
                 return None
 
             ok_o_min, open_earliest = _strictest_timestamp(
@@ -593,7 +604,7 @@ class OpenQuestionEnvelope:
             )
             if not ok_o_min or not ok_o_max:
                 return None
-            if open_latest and parse_utc_timestamp(open_latest, date_only_end_of_day=False) > now:
+            if open_latest and parse_utc_timestamp(open_latest, date_only_end_of_day=False).astimezone(timezone.utc) > now_u:
                 return None
         else:
             sched_close_raw = q.get("scheduled_close_time") or post.get("scheduled_close_time")
@@ -1335,11 +1346,10 @@ class MetaculusBotClient:
                         accepted_idx.pop(qid, None)
                         envelopes[prior_pos] = None
                         continue
-                    merged_mf = prev.has_existing_server_forecast
-                    if env.has_existing_server_forecast is True:
-                        merged_mf = True
-                    elif merged_mf is None and env.has_existing_server_forecast is False:
-                        merged_mf = False
+                    # Never let a list duplicate downgrade an inconclusive (`None`) lookup to `False`.
+                    merged_mf = (
+                        True if env.has_existing_server_forecast is True else prev.has_existing_server_forecast
+                    )
                     tightened = replace(
                         prev,
                         scheduled_close_time=new_sched,

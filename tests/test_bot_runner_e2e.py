@@ -1988,6 +1988,93 @@ class TestBotRunnerE2E(unittest.TestCase):
                 self.assertNotIn(90101, submitted_qids, field)
                 self.assertIn(90201, submitted_qids, field)
 
+    def test_inconclusive_detail_preserved_on_duplicate_and_utc_overflow_isolated(self) -> None:
+        """Duplicate list entry cannot clear unknown (`None`) forecast status; UTC OverflowError rejects only that ID."""
+        from datetime import datetime, timezone
+
+        # 1) Page 1 detail returns 503 or {}; page 2 repeats 90101 with empty my_forecasts -> MUST stay None, 0 POST
+        for detail_resp in ((503, b"{}"), (200, None)):
+            clock = {"now": datetime(2026, 5, 5, 13, 0, 0, tzinfo=timezone.utc)}
+            base_4 = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)["results"]
+            for p in base_4:
+                p["question"]["open_time"] = "2026-05-05T11:00:00Z"
+                p["question"]["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["question"]["actual_close_time"] = None
+                p["actual_close_time"] = None
+            p1_unk = json.loads(json.dumps(base_4[0]))
+            p1_unk["question"]["my_forecasts"] = None
+            p2_empty = json.loads(json.dumps(base_4[0]))
+            p2_empty["question"]["my_forecasts"] = {"latest": None, "history": []}
+            pages = [
+                {"next": "https://www.metaculus.com/api/posts/?offset=1", "results": [p1_unk]},
+                {"next": None, "results": [p2_empty, base_4[1], base_4[2], base_4[3]]},
+            ]
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ledger_path = Path(tmpdir) / f"unk_{detail_resp[0]}.sqlite3"
+                eco = _MockEcosystem(credits_sequence=[90.0], posts_pages=pages)
+
+                def transport(method, url, headers, body, timeout):
+                    if method == "GET" and url.endswith(f"/posts/{p1_unk['id']}/"):
+                        if detail_resp[0] == 503:
+                            return 503, b"{}", {}
+                        return 200, json.dumps({
+                            "id": p1_unk["id"],
+                            "status": "open",
+                            "question": {"id": 90101, "status": "open", "my_forecasts": {}},
+                        }).encode("utf-8"), {}
+                    return eco.transport(method, url, headers, body, timeout)
+
+                runner = AutonomousBotRunner(
+                    mode="bot-testing-area",
+                    tournament="32977",
+                    metaculus_client=MetaculusBotClient(token="tok", transport=transport),
+                    research_pipeline=DivergentResearchPipeline(asknews_client=AskNewsClient(api_key=""), enable_url_fetch=False),
+                    committee=MultiModelCommittee(
+                        OpenRouterClient(api_key="or-key", transport=eco.transport, max_429_retries=1, sleep_fn=lambda _: None),
+                        models=DEFAULT_COMMITTEE_MODELS,
+                    ),
+                    ledger=ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret"),
+                    max_questions_per_run=4,
+                    telemetry_stream=io.StringIO(),
+                    enable_market_lookup=False,
+                    now_fn=lambda: clock["now"],
+                )
+                summary = runner.run()
+                submitted_qids = [fc[0]["question"] for fc in eco.submitted_forecasts]
+                self.assertNotIn(90101, submitted_qids, detail_resp[0])
+                self.assertEqual(summary["errors"], 1, detail_resp[0])
+                self.assertFalse(runner.last_run_complete, detail_resp[0])
+
+        # 2) Post-level UTC OverflowError on list or detail drops only 90101, preserving 90102
+        for stage in ("list", "detail"):
+            fixed_now = datetime(2026, 5, 5, 13, 0, 0, tzinfo=timezone.utc)
+            base_4 = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)["results"]
+            for p in base_4:
+                p["question"]["open_time"] = "2026-05-05T11:00:00Z"
+                p["question"]["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+                p["scheduled_close_time"] = "2026-06-01T00:00:00Z"
+            p_bad = json.loads(json.dumps(base_4[0]))
+            if stage == "list":
+                p_bad["open_time"] = "0001-01-01T00:00:00+09:00"
+            else:
+                p_bad["question"]["my_forecasts"] = None
+            eco = _MockEcosystem(posts_pages=[{"next": None, "results": [p_bad, base_4[1]]}])
+
+            def transport(method, url, headers, body, timeout):
+                if stage == "detail" and method == "GET" and url.endswith(f"/posts/{p_bad['id']}/"):
+                    return 200, json.dumps({
+                        "id": p_bad["id"],
+                        "status": "open",
+                        "open_time": "0001-01-01T00:00:00+09:00",
+                        "question": {"id": 90101, "status": "open", "my_forecasts": {"latest": None, "history": []}},
+                    }).encode("utf-8"), {}
+                return eco.transport(method, url, headers, body, timeout)
+
+            mc = MetaculusBotClient(token="tok", transport=transport)
+            envs = mc.fetch_open_questions("32977", now_fn=lambda: fixed_now)
+            self.assertEqual([e.question.question_id for e in envs], [90102], stage)
+
 
 if __name__ == "__main__":
     unittest.main()
