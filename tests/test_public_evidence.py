@@ -38,11 +38,13 @@ class EvidenceTests(unittest.TestCase):
         return 200, (b"<rss><channel><item><title>Federal Reserve policy</title>"
                      b"<pubDate>Mon, 04 May 2026 23:00:00 GMT</pubDate></item></channel></rss>"), {}
 
-    def build(self, transport=None, ask=None, question=None):
+    def build(self, transport=None, ask=None, question=None, now=None, outside_view_fn=None):
         pipeline = research.DivergentResearchPipeline(
             asknews_client=ask or research.AskNewsClient(api_key=""),
-            public_sources=research.PublicEvidenceClient(transport=transport or self.transport))
-        return pipeline.build_briefing(question or self.q, now_utc=self.now)
+            public_sources=research.PublicEvidenceClient(transport=transport or self.transport),
+            outside_view_fn=outside_view_fn,
+        )
+        return pipeline.build_briefing(question or self.q, now_utc=now or self.now)
 
     def test_quota_exhaustion_falls_back_to_timestamped_public_sources(self):
         ask = research.AskNewsClient(api_key="unit", transport=lambda *a: (429, b"", {}))
@@ -75,6 +77,36 @@ class EvidenceTests(unittest.TestCase):
         item, = research._fred_snapshot(data, "DGS10")
         self.assertIn("1/2", item.summary)
         self.assertEqual(item.pub_date, "2026-05-04T15:16:59.999999-05:00")
+
+    def test_fixed_clock_48h_exact_boundaries_and_skip_outside_view(self):
+        ov_calls: list[int] = []
+
+        def fake_ov(question, criteria):
+            ov_calls.append(question.question_id)
+            return "Outside view text"
+
+        self.calls.clear()
+        ov_calls.clear()
+        q_inside = replace(self.q, open_time="2026-05-03T13:00:01Z")
+        b_in = self.build(question=q_inside, outside_view_fn=fake_ov)
+        self.assertNotIn("NO_WINDOW", b_in.warnings)
+        self.assertGreater(len(self.calls), 0)
+        self.assertEqual(ov_calls, [self.q.question_id])
+
+        w_now = research.EvidenceWindow.at_open(replace(self.q, open_time="2026-05-05T13:00:00Z"), self.now)
+        self.assertIsNotNone(w_now)
+        self.assertFalse(w_now.permits("2026-05-05T13:00:00Z"))
+        self.assertTrue(w_now.permits("2026-05-05T12:59:59Z"))
+
+        for bad_open in ("2026-05-03T13:00:00Z", "2026-05-03T12:59:59Z", None, "2026-05-06T00:00:00Z"):
+            self.calls.clear()
+            ov_calls.clear()
+            b_out = self.build(question=replace(self.q, open_time=bad_open), outside_view_fn=fake_ov)
+            self.assertIn("NO_WINDOW", b_out.warnings)
+            self.assertEqual(b_out.asknews_status, "no_valid_window")
+            self.assertEqual(self.calls, [])
+            self.assertEqual(ov_calls, [])
+            self.assertEqual(b_out.articles, ())
 
 
     def test_missing_or_ambiguous_open_disables_external_evidence(self):

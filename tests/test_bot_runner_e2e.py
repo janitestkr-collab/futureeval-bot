@@ -1487,6 +1487,121 @@ class TestBotRunnerE2E(unittest.TestCase):
                 self.assertEqual(s2["errors"], 1)
                 self.assertFalse(r2.last_run_complete)
 
+    def test_smoke_32977_freshness_first_recovery_priority_and_no_window_isolation(self) -> None:
+        """#32977 keeps forecast_posted recovery #1, prefers <48h open_time for remaining types, marks old-only NO_WINDOW."""
+        from datetime import datetime, timezone
+        from futureeval.research import PublicEvidenceClient
+
+        fixed_now = datetime(2026, 5, 5, 13, 0, 0, tzinfo=timezone.utc)
+        base_4 = _sample_4_type_api_posts(tournament_slug="bot-testing-area", tournament_id=32977)["results"]
+
+        # Binary: Q1 old (90101, forecast_posted recovery!) + Q1b fresh (90201) -> MUST recover 90101, ignore 90201!
+        p_bin_rec = json.loads(json.dumps(base_4[0]))
+        p_bin_rec["question"]["open_time"] = "2026-05-01T00:00:00Z"  # old
+        p_bin_rec["question"]["my_forecasts"] = {
+            "latest": {"start_time": 1765600001.0, "end_time": None, "author_id": 4242, "forecast_values": [0.42, 0.58]},
+            "history": [{"start_time": 1765600001.0, "end_time": None, "author_id": 4242, "forecast_values": [0.42, 0.58]}],
+        }
+        p_bin_fresh = json.loads(json.dumps(base_4[0]))
+        p_bin_fresh["id"] = 92001
+        p_bin_fresh["question"]["id"] = 90201
+        p_bin_fresh["question"]["post_id"] = 92001
+        p_bin_fresh["question"]["open_time"] = "2026-05-05T10:00:00Z"  # fresh (3h old)
+
+        # MC: old (90102) appears BEFORE fresh1 (90202) and fresh2 (90302) -> MUST pick fresh1 (90202) in existing order!
+        p_mc_old = json.loads(json.dumps(base_4[1]))
+        p_mc_old["question"]["open_time"] = "2026-05-03T13:00:00Z"  # exact 48h -> NO_WINDOW
+        p_mc_fresh1 = json.loads(json.dumps(base_4[1]))
+        p_mc_fresh1["id"] = 92002
+        p_mc_fresh1["question"]["id"] = 90202
+        p_mc_fresh1["question"]["post_id"] = 92002
+        p_mc_fresh1["question"]["open_time"] = "2026-05-05T11:00:00Z"  # fresh #1
+        p_mc_fresh2 = json.loads(json.dumps(base_4[1]))
+        p_mc_fresh2["id"] = 93002
+        p_mc_fresh2["question"]["id"] = 90302
+        p_mc_fresh2["question"]["post_id"] = 93002
+        p_mc_fresh2["question"]["open_time"] = "2026-05-05T12:00:00Z"  # fresh #2
+
+        # Numeric: old-only (90103, 50h old) -> MUST record NO_WINDOW, 0 feed/market calls, skip outside_view_fn!
+        p_num_old = json.loads(json.dumps(base_4[2]))
+        p_num_old["question"]["open_time"] = "2026-05-03T11:00:00Z"  # 50h old
+
+        # Discrete: fresh (90104, 1h old) -> VALID_WINDOW
+        p_disc_fresh = json.loads(json.dumps(base_4[3]))
+        p_disc_fresh["question"]["open_time"] = "2026-05-05T12:00:00Z"
+
+        page = {
+            "next": None,
+            "results": [p_bin_fresh, p_bin_rec, p_mc_old, p_mc_fresh1, p_mc_fresh2, p_num_old, p_disc_fresh],
+        }
+
+        feed_calls_by_qid: list[str] = []
+        ov_qids: list[int] = []
+
+        def public_transport(method, url, headers, body, timeout):
+            feed_calls_by_qid.append(url)
+            return 200, json.dumps({"articles": []}).encode("utf-8"), {}
+
+        def fake_ov(question: QuestionSpec, criteria: str) -> str:
+            ov_qids.append(question.question_id)
+            return "Fixed clock outside view"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger_path = Path(tmpdir) / "smoke_fresh.sqlite3"
+            led = ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret")
+            led.record_forecast_posted(
+                question_id=90101,
+                post_id=91001,
+                mode="bot-testing-area",
+                tournament="32977",
+                forecast_http_status=201,
+            )
+            led.close()
+
+            eco = _MockEcosystem(credits_sequence=[90.0], posts_pages=[page])
+            or_client = OpenRouterClient(
+                api_key="or-key",
+                transport=eco.transport,
+                max_429_retries=1,
+                sleep_fn=lambda _: None,
+            )
+            stream = io.StringIO()
+            runner = AutonomousBotRunner(
+                mode="bot-testing-area",
+                tournament="32977",
+                metaculus_client=MetaculusBotClient(token="tok", transport=eco.transport),
+                research_pipeline=DivergentResearchPipeline(
+                    asknews_client=AskNewsClient(api_key="", transport=eco.transport),
+                    public_sources=PublicEvidenceClient(transport=public_transport),
+                    outside_view_fn=fake_ov,
+                    enable_url_fetch=False,
+                ),
+                committee=MultiModelCommittee(or_client, models=DEFAULT_COMMITTEE_MODELS),
+                ledger=ForecastLedger(ledger_path, hmac_key="unit-test-hmac-secret"),
+                max_questions_per_run=4,
+                telemetry_stream=stream,
+                enable_market_lookup=False,
+                now_fn=lambda: fixed_now,
+            )
+            summary = runner.run()
+            self.assertEqual(set(json.loads(stream.getvalue().strip()).keys()), BLIND_TELEMETRY_ALLOWED_KEYS)
+            self.assertEqual(summary["errors"], 0)
+            self.assertEqual(summary["submitted"], 4)
+            self.assertTrue(runner.last_run_complete)
+            self.assertEqual(runner.smoke_types_completed, set(SMOKE_REQUIRED_TYPES))
+
+            # Recovery Q 90101 had 0 new forecast POST; new forecasts were MC fresh1 (90202), Num old (90103), Disc fresh (90104)
+            submitted_qids = [fc[0]["question"] for fc in eco.submitted_forecasts]
+            self.assertEqual(submitted_qids, [90202, 90103, 90104])
+            # Window status recorded cleanly without stdout leakage
+            self.assertEqual(runner.smoke_window_status["multiple_choice"], "VALID_WINDOW")
+            self.assertEqual(runner.smoke_window_status["numeric"], "NO_WINDOW")
+            self.assertEqual(runner.smoke_window_status["discrete"], "VALID_WINDOW")
+            self.assertEqual(runner.smoke_no_window_types, {"numeric"})
+            self.assertIn(90103, runner.no_window_question_ids)
+            # outside_view_fn ran ONLY on VALID_WINDOW questions (90202, 90104), skipped on NO_WINDOW (90103)
+            self.assertEqual(ov_qids, [90202, 90104])
+
 
 if __name__ == "__main__":
     unittest.main()

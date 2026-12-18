@@ -300,6 +300,46 @@ class TestResearchModule(unittest.TestCase):
         reversed_prompt = briefing.format_for_forecaster(reversed_order=True)
         self.assertLess(reversed_prompt.index("Lens 2"), reversed_prompt.index("Lens 1"))
 
+    def test_no_window_old_question_skips_feeds_markets_and_outside_view(self) -> None:
+        network_calls: list[str] = []
+        ov_calls: list[int] = []
+
+        def fail_if_called(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float):
+            network_calls.append(url)
+            raise AssertionError(f"Unexpected network call for NO_WINDOW question: {url}")
+
+        def ov_fn(question: QuestionSpec, criteria: str) -> str:
+            ov_calls.append(question.question_id)
+            return "Should not run"
+
+        old_q = QuestionSpec(
+            question_id=50002,
+            post_id=60002,
+            question_type="binary",
+            title="Will the US 10-year Treasury yield exceed 4.50% on May 15, 2026?",
+            unit="%",
+            open_time="2026-12-10T12:00:00Z",  # exactly 48h before now -> NO_WINDOW
+            actual_close_time="2026-12-31T23:59:00Z",
+        )
+        pipeline = DivergentResearchPipeline(
+            asknews_client=AskNewsClient(api_key="k", transport=fail_if_called),
+            primary_extractor=PrimarySourceExtractor(transport=fail_if_called, resolve_dns_check=False),
+            outside_view_fn=ov_fn,
+        )
+        brief = pipeline.build_briefing(
+            old_q,
+            now_utc=datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc),
+            background="Background context only.",
+            resolution_criteria="Official criteria.",
+            enable_market_lookup=True,
+        )
+        self.assertIn("NO_WINDOW", brief.warnings)
+        self.assertEqual(brief.asknews_status, "no_valid_window")
+        self.assertEqual(network_calls, [])
+        self.assertEqual(ov_calls, [])
+        self.assertIn("Background context only.", brief.lens1_news_and_primary)
+        self.assertIsNone(brief.market_lookup_at_utc)
+
 
 if __name__ == "__main__":
     unittest.main()

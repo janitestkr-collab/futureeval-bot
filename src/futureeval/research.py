@@ -931,6 +931,8 @@ class DivergentResearchPipeline:
 
         else:
             asknews_status = "unconfigured" if window else "no_valid_window"
+            if not window:
+                warnings.append("NO_WINDOW")
 
         if window and not articles and self.public_sources:
             articles = self.public_sources.search(question.title, window, warnings)
@@ -947,7 +949,7 @@ class DivergentResearchPipeline:
             lens1_parts.append("No live news or primary documents retrieved; rely on resolution criteria and base rates.")
 
         # --- STEP 2: Independent Lens 2 (Outside-View Base Rate & Counter-Evidence) ---
-        if self.outside_view_fn is not None:
+        if self.outside_view_fn is not None and window:
             try:
                 lens2_text = self.outside_view_fn(question, resolution_criteria).strip()
             except BudgetExhaustedError:

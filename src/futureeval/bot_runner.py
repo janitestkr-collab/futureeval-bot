@@ -55,6 +55,7 @@ from futureeval.research import (
     AskNewsClient,
     DEFAULT_USER_AGENT,
     DivergentResearchPipeline,
+    EvidenceWindow,
     HttpStatusError,
     HttpTransport,
     PublicEvidenceClient,
@@ -1713,6 +1714,7 @@ class AutonomousBotRunner:
         use_atomic_endpoint: bool = False,
         telemetry_stream: TextIO | None = None,
         enable_market_lookup: bool = True,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         sanitize_env()
         self.mode = mode
@@ -1728,7 +1730,11 @@ class AutonomousBotRunner:
         self.run_timeout_seconds = float(run_timeout_seconds)
         self.use_atomic_endpoint = bool(use_atomic_endpoint)
         self.enable_market_lookup = enable_market_lookup
+        self._now_fn: Callable[[], datetime] = now_fn or (lambda: datetime.now(timezone.utc))
         self.smoke_types_completed: set[str] = set()
+        self.smoke_window_status: dict[str, str] = {}
+        self.smoke_no_window_types: set[str] = set()
+        self.no_window_question_ids: set[int] = set()
         self.last_run_complete: bool = True
         self.firewall = BlindTelemetryFirewall(
             mode=self.mode,
@@ -1796,14 +1802,21 @@ class AutonomousBotRunner:
     def _select_smoke_candidates(
         self,
         envelopes: list[OpenQuestionEnvelope],
+        *,
+        now_utc: datetime | None = None,
     ) -> list[OpenQuestionEnvelope]:
         """Select 1 eligible question per each of the 4 distinct types for `#32977` smoke test.
 
         Two-pass priority:
           1. Prioritize ALL existing `forecast_posted` recovery questions per type FIRST so a new
              question appearing on page 1 never strands an incomplete recovery or creates a 5th forecast.
-          2. Fill remaining uncovered question types with eligible fresh questions.
+          2. For remaining uncovered types only, prefer eligible questions with a valid
+             `EvidenceWindow.at_open` (`< 48h`) in existing order; fall back to old-only questions
+             recorded as `NO_WINDOW` solely to exercise the submission path.
         """
+        now = now_utc or self._now_fn()
+        self.smoke_window_status = {}
+        self.smoke_no_window_types = set()
         recovery_envs: list[OpenQuestionEnvelope] = []
         covered_types: set[str] = set()
         fresh_candidates: list[OpenQuestionEnvelope] = []
@@ -1832,20 +1845,35 @@ class AutonomousBotRunner:
                 continue
             fresh_candidates.append(env)
 
-        selected_fresh_by_type: dict[str, OpenQuestionEnvelope] = {}
+        in_window_candidates: list[OpenQuestionEnvelope] = []
+        no_window_candidates: list[OpenQuestionEnvelope] = []
         for env in fresh_candidates:
-            qtype = env.question.question_type
-            if qtype in covered_types or qtype in selected_fresh_by_type:
-                continue
-            if env.has_existing_server_forecast is True:
-                self.firewall.record_duplicate_skip()
-                continue
-            if env.has_existing_server_forecast is None:
-                # Refuse unknown `my_forecasts` unless verified empty via authenticated lookup
-                self.firewall.record_error()
-                self.last_run_complete = False
-                continue
-            selected_fresh_by_type[qtype] = env
+            if EvidenceWindow.at_open(env.question, now) is not None:
+                in_window_candidates.append(env)
+            else:
+                no_window_candidates.append(env)
+
+        selected_fresh_by_type: dict[str, OpenQuestionEnvelope] = {}
+        for window_tag, bucket in (("VALID_WINDOW", in_window_candidates), ("NO_WINDOW", no_window_candidates)):
+            for env in bucket:
+                qtype = env.question.question_type
+                if qtype in covered_types or qtype in selected_fresh_by_type:
+                    continue
+                if env.has_existing_server_forecast is True:
+                    self.firewall.record_duplicate_skip()
+                    continue
+                if env.has_existing_server_forecast is None:
+                    # Refuse unknown `my_forecasts` unless verified empty via authenticated lookup
+                    self.firewall.record_error()
+                    self.last_run_complete = False
+                    continue
+                selected_fresh_by_type[qtype] = env
+                self.smoke_window_status[qtype] = window_tag
+                if window_tag == "NO_WINDOW":
+                    self.smoke_no_window_types.add(qtype)
+                    self.no_window_question_ids.add(env.question.question_id)
+                if len(covered_types) + len(selected_fresh_by_type) >= len(SMOKE_REQUIRED_TYPES):
+                    break
             if len(covered_types) + len(selected_fresh_by_type) >= len(SMOKE_REQUIRED_TYPES):
                 break
 
@@ -2101,7 +2129,11 @@ class AutonomousBotRunner:
 
     def _run_owned(self, questions_override: Sequence[OpenQuestionEnvelope] | None) -> None:
         self.smoke_types_completed = set()
+        self.smoke_window_status = {}
+        self.smoke_no_window_types = set()
+        self.no_window_question_ids = set()
         self.last_run_complete = True
+        run_now = self._now_fn()
         deadline = time.monotonic() + max(self.run_timeout_seconds, 1.0)
 
         if self.mode != "dry-run":
@@ -2124,6 +2156,7 @@ class AutonomousBotRunner:
                     limit=fetch_limit,
                     max_pages=10,
                     deadline=deadline,
+                    now_utc=run_now,
                 )
                 if getattr(self.metaculus, "last_fetch_timed_out", False) or time.monotonic() >= deadline:
                     self.last_run_complete = False
@@ -2133,7 +2166,7 @@ class AutonomousBotRunner:
                 return
 
         if self.mode == "bot-testing-area":
-            envelopes = self._select_smoke_candidates(envelopes)
+            envelopes = self._select_smoke_candidates(envelopes, now_utc=run_now)
             if len(envelopes) < len(SMOKE_REQUIRED_TYPES):
                 # Cannot guarantee all 4 distinct types on #32977 -> incomplete smoke run
                 self.last_run_complete = False
@@ -2252,11 +2285,14 @@ class AutonomousBotRunner:
             self.committee.client.begin_question_budget(question_est_cost)
 
             try:
+                if EvidenceWindow.at_open(q, run_now) is None:
+                    self.no_window_question_ids.add(q.question_id)
                 briefing = self.research.build_briefing(
                     q,
                     resolution_criteria=env.resolution_criteria,
                     background=env.background,
                     enable_market_lookup=self.enable_market_lookup,
+                    now_utc=run_now,
                 )
                 if time.monotonic() >= deadline:
                     raise _RunDeadlineExceeded()
